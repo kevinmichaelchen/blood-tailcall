@@ -1,0 +1,201 @@
+/// Acting as a subgraph of Apollo Federation: `_entities` and `_service`.
+namespace schema
+
+priv const TAIL: str = "extend schema @link(\n\turl: \"https://specs.apollo.dev/federation/v2.3\",\n\timport: [\"@key\", \"@tag\", \"@shareable\", \"@inaccessible\", \"@override\", \"@external\", \"@provides\", \"@requires\", \"@composeDirective\", \"@interfaceObject\"]\n)\n"
+
+fn Loader.federate(mut l: Loader, query: u32) {
+    let entities: Vec<u32> = []
+    for i in 0..l.types.len() { if l.types[i].entity is .Some(_) { entities.push(i.to_u32()) } }
+    for name in ["_Service", "_Entity", "_Any"] { if l.type_at.contains(name) { l.fault("'$name' belongs to Apollo Federation"); return } }
+    let must = gql.Wrap { depth: 0, nonnull: 1 }
+    let string = l.type_at.lookup("String") ?? 0
+    let service = Type { name: "_Service", desc: .None, kind: .Object, field_at: Map.new(), members: Map.new() }
+    service.field_at.insert("sdl", 0)
+    service.fields.push(Field { name: "sdl", path: ["sdl"], desc: .None, args: [], ty: Ty { base: string, wrap: gql.Wrap {} }, source: .Parent, deprecated: .None })
+    l.add(service)
+    let service_at = l.types.len().to_u32() - 1
+    l.exprs.push(Template { segs: [] })
+    let sdl = l.exprs.len() - 1
+    l.append_field(query, Field { name: "_service", desc: .Some("Apollo federation Query._service resolver"), args: [], ty: Ty { base: service_at, wrap: must }, source: .Expr { at: sdl.to_u32() }, deprecated: .None })
+    if !entities.is_empty() {
+        l.add(Type { name: "_Any", desc: .None, kind: .Scalar, field_at: Map.new(), members: Map.new() })
+        let any = l.types.len().to_u32() - 1
+        l.add(Type { name: "_Entity", desc: .None, kind: .Union, possible: entities, field_at: Map.new(), members: Map.new() })
+        let entity = l.types.len().to_u32() - 1
+        let arg = Input { name: "representations", desc: .None, ty: Ty { base: any, wrap: gql.Wrap { depth: 1, nonnull: 3 } }, default: .None }
+        l.append_field(query, Field {
+            name: "_entities", desc: .Some("Apollo federation Query._entities resolver"), args: [arg]
+            ty: Ty { base: entity, wrap: gql.Wrap { depth: 1, nonnull: 1 } }, source: .Entities, deprecated: .None,
+        })
+    }
+    let text = std.bytes.Bytes.new()
+    l.print(mut text, query)
+    text.push_str(TAIL)
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"sdl\":")
+    tape.push_string(mut json, text.view_of())
+    json.push_byte('}')
+    l.exprs[sdl] = Template { segs: [.Lit { text: json.to_str() ?? "{}" }] }
+}
+
+priv fn Loader.append_field(mut l: Loader, t: u32, move f: Field) {
+    let i = t.to_u64()
+    l.types[i].field_at.insert(f.name.clone(), l.types[i].fields.len().to_u32())
+    l.types[i].fields.push(f)
+}
+
+/// The names that the source of an entity needs, which are its key.
+priv fn Loader.keys(l: Loader, s: Source, mut out: Vec<str>) {
+    match s {
+        .Http(i) => {
+            let h = l.https[i.to_u64()]
+            value_names(h.path, mut out)
+            for p in h.query { value_names(p.value, mut out) }
+            for p in h.headers { value_names(p.value, mut out) }
+            if h.body is .Some(b) { value_names(b, mut out) }
+            if h.speaks is .Graphql(g) { for a in l.graphqls[g.to_u64()].args { value_names(a.value, mut out) } }
+            if h.speaks is .Grpc(g) { if l.grpcs[g.to_u64()].body is .Some(b) { value_names(b, mut out) } }
+        }
+        .Expr(i) => value_names(l.exprs[i.to_u64()], mut out),
+        .Pipe(i) => for o in l.pipes[i.to_u64()] {
+            match o { .Args(e) | .Expr(e) => value_names(l.exprs[e.to_u64()], mut out), .Http(h) => l.keys(.Http { at: h }, mut out), .Merge(m) => for p in l.merges[m.to_u64()] { l.keys(.Pipe { at: p }, mut out) }, _ => () }
+        },
+        _ => (),
+    }
+}
+
+priv fn value_names(t: Template, mut out: Vec<str>) {
+    for x in t.segs { if x is .Expr { of, path, .. } { if of is .Value { let name = path[0].clone(); if !out.contains(name) { out.push(name) } } } }
+}
+
+priv fn push_desc(mut o: std.bytes.Bytes, d: Option<str>, indent: str) {
+    let .Some(text) = d else { return }
+    o.push_str(indent)
+    o.push_str("\"\"\"\n")
+    for line in text.replace("\"\"\"", "\\\"\"\"").split("\n") { o.push_str(indent); o.push_str(line); o.push_byte('\n') }
+    o.push_str(indent)
+    o.push_str("\"\"\"\n")
+}
+
+priv fn push_marks(mut o: std.bytes.Bytes, list: Vec<gql.Directive>, not_key: bool) {
+    for d in list {
+        if !federation(d.name) || (not_key && d.name == "key") { continue }
+        o.push_str(" @")
+        o.push_str(d.name)
+        if !d.args.is_empty() {
+            o.push_byte('(')
+            for i in 0..d.args.len() { if i > 0 { o.push_str(", ") }; o.push_str(d.args[i].name); o.push_str(": "); push_value(mut o, d.args[i].value) }
+            o.push_byte(')')
+        }
+    }
+}
+
+priv fn Loader.push_type(l: Loader, mut o: std.bytes.Bytes, t: Ty) {
+    for _ in 0..t.wrap.depth.to_u64() { o.push_byte('[') }
+    o.push_str(l.types[t.base.to_u64()].name)
+    let level = t.wrap.depth.to_u64() + 1
+    while level > 0 {
+        level -= 1
+        if (t.wrap.nonnull >> level.to_u16()) & 1 == 1 { o.push_byte('!') }
+        if level > 0 { o.push_byte(']') }
+    }
+}
+
+priv fn Loader.push_args(l: Loader, mut o: std.bytes.Bytes, args: Vec<Input>) {
+    if args.is_empty() { return }
+    o.push_byte('(')
+    for i in 0..args.len() {
+        if i > 0 { o.push_str(", ") }
+        o.push_str(args[i].name)
+        o.push_str(": ")
+        l.push_type(mut o, args[i].ty)
+        if args[i].default is .Some(v) { o.push_str(" = "); push_value(mut o, v) }
+    }
+    o.push_byte(')')
+}
+
+/// The schema as the router reads it: without sources, in alphabetical order.
+priv fn Loader.print(l: Loader, mut o: std.bytes.Bytes, query: u32) {
+    o.push_str("schema {\n  query: ")
+    o.push_str(l.types[query.to_u64()].name)
+    if l.type_at.lookup(l.mutation_name) is .Some(_) { o.push_str("\n  mutation: "); o.push_str(l.mutation_name) }
+    o.push_str("\n}\n")
+    // Only scalars that something uses, except those of GraphQL itself.
+    let used: Vec<u32> = []
+    for t in l.types { if !t.meta { for f in t.fields { used.push(f.ty.base); for a in f.args { used.push(a.ty.base) } }; for f in t.inputs { used.push(f.ty.base) } } }
+    let order: Vec<(str, u64)> = []
+    for i in 0..l.types.len() {
+        let t = l.types[i]
+        if t.meta { continue }
+        if t.kind is .Scalar {
+            match t.name { "Int" | "Float" | "String" | "Boolean" | "ID" => continue, _ => () }
+            if !used.contains(i.to_u32()) { continue }
+        }
+        order.push((t.name.clone(), i))
+    }
+    order.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    for group in 0..2 {
+        // Scalars and unions come first, as Tailcall prints them.
+        for (name, i) in order {
+            let t = l.types[i]
+            if (t.kind is .Scalar || t.kind is .Union) != (group == 0) { continue }
+            let marks: Vec<gql.Directive> = if l.def_at.lookup(name) is .Some(d) { l.defs[d].directives.clone() } else { [] }
+            o.push_byte('\n')
+            push_desc(mut o, t.desc, "")
+            match t.kind {
+                .Scalar => { o.push_str("scalar "); o.push_str(name); push_marks(mut o, marks, false); o.push_byte('\n') }
+                .Union => {
+                    o.push_str("union ")
+                    o.push_str(name)
+                    push_marks(mut o, marks, false)
+                    o.push_str(" = ")
+                    let names: Vec<str> = []
+                    for p in t.possible { names.push(l.types[p.to_u64()].name.clone()) }
+                    names.sort_by({ a, b => std.bytes.cmp(a, b) })
+                    o.push_str(std.text.join(names, " | "))
+                    o.push_byte('\n')
+                }
+                .Object | .Interface => {
+                    o.push_str(if t.kind is .Object { "type " } else { "interface " })
+                    o.push_str(name)
+                    for k in 0..t.interfaces.len() { o.push_str(if k == 0 { " implements " } else { " & " }); o.push_str(l.types[t.interfaces[k].to_u64()].name) }
+                    let keys: Vec<str> = []
+                    if t.entity is .Some(s) { l.keys(s, mut keys) }
+                    push_marks(mut o, marks, !keys.is_empty())
+                    if !keys.is_empty() { o.push_str(" @key(fields: \""); o.push_str(std.text.join(keys, " ")); o.push_str("\")") }
+                    o.push_str(" {\n")
+                    let fields: Vec<(str, u64)> = []
+                    for k in 0..t.fields.len() { fields.push((t.fields[k].name.clone(), k)) }
+                    fields.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+                    for (fname, k) in fields {
+                        let f = t.fields[k]
+                        o.push_str("  ")
+                        o.push_str(fname)
+                        l.push_args(mut o, f.args)
+                        o.push_str(": ")
+                        l.push_type(mut o, f.ty)
+                        if l.def_at.lookup(name) is .Some(d) { for g in fields_of(l.defs[d].body) { if f.path.len() == 1 && g.name == f.path[0] { push_marks(mut o, g.directives, false) } } }
+                        o.push_byte('\n')
+                    }
+                    o.push_str("}\n")
+                }
+                .Enum => {
+                    o.push_str("enum ")
+                    o.push_str(name)
+                    push_marks(mut o, marks, false)
+                    o.push_str(" {\n")
+                    for v in t.values { o.push_str("  "); o.push_str(v.name); o.push_byte('\n') }
+                    o.push_str("}\n")
+                }
+                .Input => {
+                    o.push_str("input ")
+                    o.push_str(name)
+                    push_marks(mut o, marks, false)
+                    o.push_str(" {\n")
+                    for f in t.inputs { o.push_str("  "); o.push_str(f.name); o.push_str(": "); l.push_type(mut o, f.ty); if f.default is .Some(v) { o.push_str(" = "); push_value(mut o, v) }; o.push_byte('\n') }
+                    o.push_str("}\n")
+                }
+            }
+        }
+    }
+}

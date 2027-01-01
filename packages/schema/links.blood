@@ -1,0 +1,113 @@
+/// `@link`: other files that belong to a configuration.
+namespace schema
+
+priv fn kind_of(name: str) -> Option<FileKind> {
+    match name {
+        "Config" => .Some(.Config), "Script" => .Some(.Script), "Operation" => .Some(.Operation), "Protobuf" => .Some(.Protobuf),
+        "Htpasswd" => .Some(.Htpasswd), "Jwks" => .Some(.Jwks), "Cert" => .Some(.Cert), "Key" => .Some(.Key), "Grpc" => .Some(.Grpc),
+        _ => .None,
+    }
+}
+
+fn Loader.read_link(mut l: Loader, d: gql.Directive) -> Option<Link> {
+    let src = ""
+    let kind: FileKind = .Config
+    let out = Link { src: "", kind, id: .None, meta: .None, headers: [], proto_paths: [] }
+    for a in d.args {
+        match a.name {
+            "src" => src = l.str(a),
+            "id" => if !(a.value is .Null) { out.id = .Some(l.str(a)) },
+            "type" => if kind_of(l.word(a)) is .Some(k) { kind = k } else { l.fault("unknown type '${l.word(a)}'") },
+            "meta" => if !(a.value is .Null) { out.meta = .Some(a.value.clone()) },
+            "headers" => for (key, value, _) in move l.pairs(a, "") { out.headers.push(Pair { key, value }) },
+            "protoPaths" => if !(a.value is .Null) { out.proto_paths = l.texts(a) },
+            _ => l.fault("unknown option '${a.name}'"),
+        }
+    }
+    if src == "" { l.fault("src cannot be empty"); return .None }
+    out.src = src
+    out.kind = kind
+    .Some(out)
+}
+
+/// The files that a configuration asks for. What is wrong with it, `load` reports.
+pub fn links(f: File) -> Vec<Link> {
+    let out: Vec<Link> = []
+    if !(f.kind is .Config) { return out }
+    let sdl = try { gql.parse_sdl(f.text)? } catch { _ => return out }
+    let l = Loader { type_at: Map.new(), def_at: Map.new(), protos: rpc.load([]) catch { _ => return out } }
+    for s in sdl.schemas { for d in s.directives { if d.name == "link" { if l.read_link(d) is .Some(x) { out.push(x) } } } }
+    out
+}
+
+/// Names and passwords, or the public keys that signed tokens are checked with.
+fn Loader.read_login(mut l: Loader, f: File) {
+    let id = f.id ?? f.name
+    if f.kind is .Htpasswd {
+        let users: Vec<Pair> = []
+        for line in f.text.split("\n") {
+            let text = line.trim()
+            if text.is_empty() || text.starts_with("#") { continue }
+            let at = text.find(":") ?? 0
+            if at == 0 { l.fault("${f.name}: a line must be name:password"); continue }
+            users.push(Pair { key: text[0..at].clone(), value: text[at + 1..text.len()].clone() })
+        }
+        l.providers.push(Provider { id: id.clone(), login: .Basic { users } })
+        return
+    }
+    let issuer: Option<str> = .None
+    let audiences: Vec<str> = []
+    let optional_kid = false
+    if f.meta is .Some(v) {
+        for m in object(v) {
+            let a = gql.Arg { name: "meta.${m.name}", value: m.value.clone(), pos: gql.Pos { line: 0, col: 0 } }
+            match m.name {
+                "issuer" => issuer = .Some(l.str(a)),
+                "audiences" => audiences = l.texts(a),
+                "optionalKid" => optional_kid = l.bool(a),
+                _ => l.fault("${f.name}: unknown option '${m.name}' in meta"),
+            }
+        }
+    }
+    let good = try { let d = tape.Doc.parse_str(f.text)?; d.get(0, "keys") is .Some(_) } catch { _ => false }
+    if !good { l.fault("${f.name}: expected a JSON object with a list of keys") }
+    l.providers.push(Provider { id: id.clone(), login: .Jwt { keys: f.text.clone(), issuer, audiences, optional_kid } })
+}
+
+/// Operations with `@rest(method: GET, path: "/user/$id", query: {..}, body: $var)`.
+fn Loader.read_operations(mut l: Loader, f: File, mut out: Vec<Rest>) {
+    let q = try { gql.parse_query(f.text, gql.Limits {})? } catch { gql.Bad { msg, pos } => { l.fault("${f.name}:${pos.line}:${pos.col}: $msg"); return } }
+    l.in(f.name)
+    for op in q.ops {
+        for d in op.directives {
+            if d.name != "rest" { continue }
+            let r = Rest { method: "", path: [], query: [], body: .None, vars: [], text: f.text.clone(), name: (op.name ?? "").clone() }
+            for v in op.vars { r.vars.push(Pair { key: v.name.clone(), value: if v.ty.wrap.is_list() { "" } else { v.ty.name.clone() } }) }
+            let path = ""
+            for a in d.args {
+                match a.name {
+                    "method" => r.method = std.text.ascii_upper_str(l.word(a)),
+                    "path" => path = l.str(a),
+                    "query" => for x in object(a.value) {
+                        if x.value is .Var(name) { r.query.push(Pair { key: x.name.clone(), value: name.clone() }) } else { l.fault("query.${x.name} must be a variable") }
+                    },
+                    "body" => if a.value is .Var(name) { r.body = .Some(name.clone()) } else { l.fault("body must be a variable") },
+                    _ => l.fault("unknown option '${a.name}'"),
+                }
+            }
+            if r.method == "" { l.fault("Method not provided in the directive") }
+            if !path.starts_with("/") { l.fault("Path not provided in the directive") }
+            for part in path.split("/") {
+                if part.is_empty() { continue }
+                if part.starts_with("$") { r.path.push(.Var { name: part[1..part.len()].clone() }) } else { r.path.push(.Is { text: part.clone() }) }
+            }
+            let used: Vec<str> = []
+            for p in r.path { if p is .Var(name) { used.push(name.clone()) } }
+            for p in r.query { used.push(p.value.clone()) }
+            if r.body is .Some(b) { used.push(b.clone()) }
+            for name in used { if r.vars.find_index({ v => v.key == name }) is .None { l.fault("the operation has no variable '$name'") } }
+            out.push(r)
+        }
+    }
+    l.out()
+}

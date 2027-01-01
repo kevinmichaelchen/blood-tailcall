@@ -40,7 +40,7 @@ priv fn setup() -> schema.Schema needs { std.sys.Env } fails { schema.Invalid } 
 priv fn serve(s: schema.Schema, mut e: Engine, body: str, table: [(str, str)], mut log: Vec<str>) -> str {
     let doc = tape.Doc.parse_str(body) catch { _ => return "bad test" }
     let out = std.bytes.Bytes.new()
-    let run = match e.start(s, doc, [Pair { name: "x-user", value: "u1" }]) {
+    let run = match e.start(s, doc, [Pair { name: "x-user", value: "u1" }], []) {
         .Run(run) => run,
         .Refused(problems) => { push_problems(mut out, problems); return out.to_str() ?? "" }
     }
@@ -69,7 +69,12 @@ priv fn serve(s: schema.Schema, mut e: Engine, body: str, table: [(str, str)], m
 
 priv fn ask(q: str, table: [(str, str)]) -> (str, str) needs { std.sys.Env } {
     let s = setup() catch { schema.Invalid { faults } => return (faults[0].line(), "") }
-    let e = Engine.new(s, Limits {}, gql.Limits {})
+    ask_of(s, q, table)
+}
+
+priv fn ask_of(s: schema.Schema, q: str, table: [(str, str)]) -> (str, str) {
+    let js = scripts(s, 0.0, 1) catch { script.Failed { why } => return (why, "") }
+    let e = Engine.new(s, Limits {}, gql.Limits {}, move js)
     let before = e.docs.live()
     let body = std.bytes.Bytes.new()
     let log: Vec<str> = []
@@ -249,5 +254,79 @@ test "small queries cannot ask for enormous work" {
         let (b, log) = ask(wide, [])
         assert b == r#"{"errors":[{"message":"The query selects too many fields."}]}"#
         assert log == ""
+    }
+}
+
+priv const MORE: str = r#"
+schema @server @upstream(onRequest: "before") @link(type: Script, src: "a.js") { query: Query }
+type Query @addField(name: "city", path: ["user", "address", "city"]) {
+  user: User @http(url: "http://up/user")
+  moved: JSON @http(url: "http://up/old")
+  made: JSON @http(url: "http://up/made")
+  pets: [Pet] @http(url: "http://up/pets")
+  one(id: Int!): User @http(url: "http://up/users/{{.args.id}}")
+  seven: User @call(steps: [{query: "one", args: {id: 7}}])
+}
+type User { id: Int! name: String @modify(name: "title") secret: String @omit address: Address loud: String @js(name: "loud") bad: String @js(name: "bad") }
+type Address { city: String }
+union Pet = Cat | Dog
+type Cat { meow: Int }
+type Dog { bark: Int }
+"#
+
+priv const SCRIPT: str = r#"
+function loud(v) { return JSON.stringify(JSON.parse(v).name.toUpperCase()) }
+function bad(v) { throw new Error("no") }
+function before({request}) {
+  if (request.uri.path == "/old") return {response: {status: 302, headers: {location: "/new"}}}
+  if (request.uri.path == "/made") return {response: {status: 200, headers: {}, body: "[1]"}}
+  return {request}
+}
+"#
+
+priv fn more(js: str) -> schema.Schema needs { std.sys.Env } fails { schema.Invalid } {
+    schema.load([schema.File { name: "m", text: MORE.clone() }, schema.File { name: "a.js", text: js.clone(), kind: .Script }])?
+}
+
+test "scripts change values and requests" {
+    provide { std.sys.Host } {
+        let s = more(SCRIPT)?
+        let (a, log) = ask_of(s, "{ user { loud } }", [("GET /user", r#"{"id":1,"name":"ann"}"#)])
+        assert a == r#"{"data":{"user":{"loud":"ANN"}}}"#
+        assert log == "GET /user"
+        let (b, _) = ask_of(s, "{ user { bad loud } }", [("GET /user", r#"{"id":1,"name":"ann"}"#)])
+        assert b.contains(r#""bad":null,"loud":"ANN""#) && b.contains("\"errors\"")
+        let (c, log2) = ask_of(s, "{ moved }", [("GET /new", "1")])
+        assert c == r#"{"data":{"moved":1}}"#
+        assert log2 == "GET /new"
+        let (d, log3) = ask_of(s, "{ made }", [])
+        assert d == r#"{"data":{"made":[1]}}"#
+        assert log3 == ""
+        let (e, _) = ask_of(more("function loud(v) { return v }")?, "{ made }", [])
+        assert e.contains("has no function")
+    }
+}
+
+test "changed, left out, added and called fields" {
+    provide { std.sys.Host } {
+        let s = more(SCRIPT)?
+        let user = r#"{"id":7,"name":"n","secret":"x","address":{"city":"Oslo"}}"#
+        let (a, _) = ask_of(s, "{ user { id title } city }", [("GET /user", user.clone())])
+        assert a == r#"{"data":{"user":{"id":7,"title":"n"},"city":"Oslo"}}"#
+        let (b, log) = ask_of(s, "{ user { secret } }", [("GET /user", user.clone())])
+        assert b.contains("Cannot query field") && log == ""
+        let (c, log2) = ask_of(s, "{ seven { title } }", [("GET /users/7", user.clone())])
+        assert c == r#"{"data":{"seven":{"title":"n"}}}"#
+        assert log2 == "GET /users/7"
+    }
+}
+
+test "unions take the type that fits" {
+    provide { std.sys.Host } {
+        let s = more(SCRIPT)?
+        let (a, _) = ask_of(s, "{ pets { __typename ... on Cat { meow } ... on Dog { bark } } }", [("GET /pets", r#"[{"Dog":{"bark":2}},{"Cat":{"meow":1}}]"#)])
+        assert a == r#"{"data":{"pets":[{"__typename":"Dog","bark":2},{"__typename":"Cat","meow":1}]}}"#
+        let (b, _) = ask_of(s, "{ pets { ... on User { id } } }", [])
+        assert b.contains("errors")
     }
 }

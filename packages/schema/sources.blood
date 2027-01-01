@@ -1,0 +1,254 @@
+/// Where the data of a field comes from, built from its directives.
+namespace schema
+
+/// A `@call` can lead to another one. Deeper than this it can only be a circle.
+priv const MAX_CALLS: u64 = 16
+
+/// Reads every source among `list`. Several are all asked, and what they give is joined.
+fn Loader.source_of(mut l: Loader, list: Vec<gql.Directive>, scope: Scope, depth: u64) -> Option<Source> needs { std.sys.Env } {
+    let found: Vec<Vec<Op>> = []
+    for x in list {
+        l.in("@${x.name}")
+        let ops: Option<Vec<Op>> = match x.name {
+            "http" => l.read_http(x, scope),
+            "expr" => l.read_expr(x, scope),
+            "graphQL" => l.read_graphql(x, scope),
+            "grpc" => l.read_grpc(x, scope),
+            "call" => l.read_call(x, scope, depth),
+            "js" => l.read_js(x),
+            // Read elsewhere.
+            "deprecated" | "modify" | "omit" | "addField" | "cache" | "protected" | "discriminate" | "specifiedBy" => .None,
+            _ => { if !federation(x.name) { l.fault("unknown directive @${x.name}") }; .None }
+        }
+        if ops is .Some(o) { found.push(o.clone()) }
+        l.out()
+    }
+    if found.is_empty() { return .None }
+    if found.len() == 1 { return .Some(l.pipe(found[0].clone())) }
+    let parts: Vec<u32> = []
+    for ops in move found { l.pipes.push(ops); parts.push(l.pipes.len().to_u32() - 1) }
+    l.merges.push(parts)
+    .Some(l.pipe([.Merge { at: l.merges.len().to_u32() - 1 }]))
+}
+
+priv fn Loader.read_js(mut l: Loader, d: gql.Directive) -> Option<Vec<Op>> {
+    let name = ""
+    for a in d.args { if a.name == "name" { name = l.str(a) } else { l.fault("unknown option '${a.name}'") } }
+    if name == "" { l.fault("name is required"); return .None }
+    .Some([l.script(name)])
+}
+
+/// The address and headers that `@graphQL` and `@grpc` have in common with `@http`.
+priv fn Loader.remote(mut l: Loader, d: gql.Directive, scope: Scope, mut h: Http) needs { std.sys.Env } {
+    let url: Option<str> = .None
+    for a in d.args {
+        match a.name {
+            "url" => url = .Some(l.str(a)),
+            "dedupe" => h.dedupe = l.bool(a),
+            "headers" => {
+                l.in("headers")
+                for (key, value, _) in move l.pairs(a, "") {
+                    if !header_name(key) || framing(key) { l.fault("header '$key' is not allowed") }
+                    if !header_value(value) { l.fault("header '$key' has characters that are not allowed") }
+                    h.headers.push(Header { key: std.text.ascii_lower_str(key), value: l.template(value, .Text, scope, false) })
+                }
+                l.out()
+            }
+            _ => (),
+        }
+    }
+    let .Some(address) = url else { l.fault("url is required"); return }
+    l.in("url")
+    l.read_url(address, scope, mut h)
+    l.out()
+}
+
+priv fn empty_http() -> Http {
+    Http { method: "POST", host: 0, path: Template { segs: [] }, query: [], headers: [], body: .None, batch: .None, dedupe: false }
+}
+
+priv fn Loader.read_graphql(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Vec<Op>> needs { std.sys.Env } {
+    let before = l.faults.len()
+    let g = Graphql { name: "", args: [], batch: false, mutation: l.types[scope.parent.to_u64()].name == l.mutation_name }
+    let h = empty_http()
+    for a in d.args {
+        match a.name {
+            "url" | "headers" | "dedupe" => (),
+            "name" => g.name = l.str(a),
+            "batch" => g.batch = l.bool(a),
+            "args" => {
+                l.in("args")
+                for (key, value, _) in move l.pairs(a, "") { g.args.push(Header { key, value: l.literal(value, scope) }) }
+                l.out()
+            }
+            _ => l.fault("unknown option '${a.name}'"),
+        }
+    }
+    if g.name == "" { l.fault("name is required") }
+    if g.batch && !l.upstream.batch { l.fault("Batching capability was used without enabling it in upstream") }
+    l.remote(d, scope, mut h)
+    if l.faults.len() > before { return .None }
+    h.speaks = .Graphql { at: l.graphqls.len().to_u32() }
+    l.graphqls.push(g)
+    l.https.push(h)
+    .Some([.Http { at: l.https.len().to_u32() - 1 }])
+}
+
+/// A template in GraphQL syntax. Values know whether their strings are names of an enum.
+priv fn Loader.literal(mut l: Loader, text: str, scope: Scope) -> Template needs { std.sys.Env } {
+    let t = l.template(text, .Text, scope, false)
+    for i in 0..t.segs.len() {
+        let fresh: Option<Seg> = if t.segs[i] is .Expr { of, path, .. } {
+            let ty: Option<Ty> = match of {
+                .Args => if path.is_empty() { .None } else if scope.args.find_index({ a => a.name == path[0] }) is .Some(k) { l.input_ty(scope.args[k].ty, path) } else { .None },
+                .Value => l.member_ty(scope.parent, path),
+                .Headers => .None,
+            }
+            .Some(.Expr { of, path: path.clone(), how: .Literal { ty } })
+        } else { .None }
+        if fresh is .Some(s) { t.segs[i] = s.clone() }
+    }
+    t
+}
+
+priv fn Loader.input_ty(l: Loader, first: Ty, path: Vec<str>) -> Option<Ty> {
+    let at = first
+    for k in 1..path.len() {
+        let t = l.types[at.base.to_u64()]
+        let .Some(i) = t.inputs.find_index({ f => f.name == path[k] }) else { return .None }
+        at = t.inputs[i].ty
+    }
+    .Some(at)
+}
+
+priv fn Loader.member_ty(l: Loader, parent: u32, path: Vec<str>) -> Option<Ty> {
+    let at = Ty { base: parent, wrap: gql.Wrap {} }
+    for name in path {
+        if at.wrap.is_list() { at = Ty { base: at.base, wrap: at.wrap.item() }; continue }
+        let .Some(ty) = l.types[at.base.to_u64()].members.lookup(name) else { return .None }
+        at = ty
+    }
+    .Some(at)
+}
+
+priv fn Loader.read_grpc(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Vec<Op>> needs { std.sys.Env } {
+    let before = l.faults.len()
+    let g = Grpc { method: "", body: .None }
+    let h = empty_http()
+    let batch_key: Vec<str> = []
+    let select: Option<gql.Value> = .None
+    let on_body: Option<str> = .None
+    for a in d.args {
+        match a.name {
+            "url" | "headers" | "dedupe" => (),
+            "method" => g.method = l.str(a),
+            "body" => { l.in("body"); g.body = .Some(l.json_template(a.value, .Json, scope)); l.out() }
+            "batchKey" => batch_key = l.texts(a),
+            "select" => select = .Some(a.value.clone()),
+            "onResponseBody" => on_body = .Some(l.str(a)),
+            _ => l.fault("unknown option '${a.name}'"),
+        }
+    }
+    if g.method == "" { l.fault("method is required") }
+    else if g.method.split(".").len() < 3 { l.fault("Invalid method format: ${g.method}. Expected format is <package>.<service>.<method>") }
+    else if !l.linked { l.fault("Protobuf files were not specified in the config") }
+    else if l.protos.method(g.method) is .Some(m) {
+        g.path = m.path
+        g.input = m.input
+        g.output = m.output
+        if m.client_streaming || m.server_streaming { l.fault("${g.method} is a streaming method") }
+    } else {
+        let parts = g.method.split(".")
+        let service = ""
+        for i in 0..parts.len() - 1 { if i > 0 { service.push(".") }; service.push(parts[i]) }
+        l.fault(if l.protos.has_service(service) { "Couldn't find method ${parts[parts.len() - 1]}" } else { "Couldn't find definitions for service $service" })
+    }
+    l.remote(d, scope, mut h)
+    if !batch_key.is_empty() {
+        if !l.upstream.batch { l.fault("Batching capability was used without enabling it in upstream") }
+        if g.body is .None { l.fault("batchKey needs a body") }
+        if g.path != "" {
+            for f in l.protos.fields(g.input) { if f.repeated && !f.map && g.list == "" { g.list = f.json.clone() } }
+            if g.list == "" { l.fault("the input of ${g.method} has no list for a batch") }
+            let at: Option<u32> = .Some(g.output)
+            let where = ""
+            for name in batch_key {
+                let found = false
+                let next: Option<u32> = .None
+                if at is .Some(m) { for f in l.protos.fields(m) { if f.json == name || f.name == name { found = true; next = f.of } } }
+                if !found { l.fault("field ${if where == "" { name } else { "$where.$name" }} not found"); break }
+                where.push(if where == "" { name } else { ".$name" })
+                at = next
+            }
+        }
+        h.batch = .Some(Batch { param: std.u64.MAX, path: batch_key })
+    }
+    if l.faults.len() > before { return .None }
+    h.speaks = .Grpc { at: l.grpcs.len().to_u32() }
+    l.hosts[h.host.to_u64()].h2 = true
+    if on_body is .None && select is .None { l.replies.push(Reply { at: l.at.clone(), message: g.output, owner: scope.parent, field: l.at[l.at.len() - 2].clone(), path: if h.batch is .Some(b) { b.path.clone() } else { [] } }) }
+    l.grpcs.push(g)
+    l.https.push(h)
+    let ops: Vec<Op> = [.Http { at: l.https.len().to_u32() - 1 }]
+    l.after(mut ops, on_body, select)
+    .Some(ops)
+}
+
+/// `@call(steps: [{query: "name", args: {..}}])`. Each step gets what the one before it gave.
+priv fn Loader.read_call(mut l: Loader, d: gql.Directive, scope: Scope, depth: u64) -> Option<Vec<Op>> needs { std.sys.Env } {
+    let before = l.faults.len()
+    if depth >= MAX_CALLS { l.fault("the steps lead back to this field"); return .None }
+    let steps: Vec<gql.Value> = []
+    for a in d.args {
+        match a.name {
+            "steps" => steps = if a.value is .List(items) { items.clone() } else { [a.value.clone()] },
+            "dedupe" => { let _ = l.bool(a) }
+            _ => l.fault("unknown option '${a.name}'"),
+        }
+    }
+    if steps.is_empty() { l.fault("Steps can't be empty"); return .None }
+    let out: Vec<Op> = []
+    for n in 0..steps.len() {
+        let name: Option<str> = .None
+        let root = l.query_name.clone()
+        let given: Vec<gql.ObjField> = []
+        for f in object(steps[n]) {
+            match f.name {
+                "query" | "mutation" => {
+                    if f.value is .Str(text) { name = .Some(text.clone()) }
+                    if f.name == "mutation" { root = l.mutation_name.clone() }
+                }
+                "args" => given = object(f.value),
+                _ => l.fault("unknown option '${f.name}' in steps"),
+            }
+        }
+        let .Some(field) = name else { l.fault("call must have query or mutation"); continue }
+        l.in(field)
+        let def: Option<gql.FieldDef> = .None
+        if l.def_at.lookup(root) is .Some(i) { for f in fields_of(l.defs[i].body) { if f.name == field { def = .Some(f.clone()) } } }
+        let .Some(f) = def else { l.fault("$field field not found"); l.out(); continue }
+        if n > 0 { out.push(.Feed) }
+        if !given.is_empty() {
+            l.in("args")
+            let t = l.json_template(.Object { fields: given.clone() }, .Json, if n == 0 { scope } else { Scope { parent: scope.parent, args: [], select: false } })
+            l.exprs.push(t)
+            out.push(.Args { at: l.exprs.len().to_u32() - 1 })
+            l.out()
+        }
+        // Only the first step is known to lack an argument. Later ones get an unknown value.
+        let missing: Vec<str> = []
+        for a in f.args { if a.ty.wrap.required() && a.default is .None && given.find_index({ g => g.name == a.name }) is .None { missing.push("'${a.name}'") } }
+        if !missing.is_empty() && n == 0 { l.fault("no argument ${std.text.join(missing, ", ")} found") }
+        let args = l.inputs(f.args)
+        match l.source_of(f.directives, Scope { parent: scope.parent, args }, depth + 1) {
+            .Some(.Http(at)) => out.push(.Http { at }),
+            .Some(.Expr(at)) => out.push(.Expr { at }),
+            .Some(.Pipe(at)) => for o in l.pipes[at.to_u64()].clone() { out.push(o) },
+            _ => l.fault("$field field has no resolver"),
+        }
+        l.out()
+        if l.faults.len() > before { break }
+    }
+    if l.faults.len() > before { return .None }
+    .Some(out)
+}

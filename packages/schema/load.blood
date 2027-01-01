@@ -1,6 +1,15 @@
 namespace schema
 
-pub struct File { pub name: str, pub text: str }
+/// What a file is for. Everything but a configuration comes from `@link`.
+@derive(Copy, Eq, Show)
+pub enum FileKind { Config, Script, Operation, Protobuf, Htpasswd, Jwks, Cert, Key, Grpc }
+
+pub struct File { pub name: str, pub text: str, pub kind: FileKind = .Config, pub id: Option<str> = .None, pub meta: Option<gql.Value> = .None,
+    /// What the reflection service of a gRPC server sent.
+    pub descriptors: Vec<Vec<u8>> = [] }
+
+/// A file that a configuration asks for with `@link`.
+pub struct Link { pub src: str, pub kind: FileKind, pub id: Option<str>, pub meta: Option<gql.Value>, pub headers: Vec<Pair>, pub proto_paths: Vec<str> }
 
 struct Loader {
     types: Vec<Type> = [],
@@ -10,12 +19,33 @@ struct Loader {
     hosts: Vec<Host> = [],
     telemetry: Option<Telemetry> = .None,
     https: Vec<Http> = [],
+    graphqls: Vec<Graphql> = [],
+    grpcs: Vec<Grpc> = [],
     exprs: Vec<Template> = [],
+    pipes: Vec<Vec<Op>> = [],
+    paths: Vec<Vec<str>> = [],
+    names: Vec<str> = [],
+    merges: Vec<Vec<u32>> = [],
+    guards: Vec<Vec<u32>> = [],
+    providers: Vec<Provider> = [],
+    scripts: Vec<File> = [],
+    protos: rpc.Registry,
+    linked: bool = false,
+    /// Sources whose reply is compared with the type of their field, once all fields are known.
+    replies: Vec<Reply> = [],
+    defs: Vec<gql.TypeDef> = [],
+    def_at: Map<str, u64>,
+    work: Vec<Work> = [],
+    query_name: str = "Query",
+    mutation_name: str = "Mutation",
     faults: Vec<Fault> = [],
     warnings: Vec<str> = [],
     /// Where the next fault is.
     at: Vec<str> = [],
 }
+
+/// A field whose source is still to be read. `path` is set for one that `@addField` made.
+struct Work { ty: u32, field: u64, def: u64, from: u64, path: Option<Vec<str>> }
 
 fn Loader.fault(mut l: Loader, msg: str) {
     if l.faults.len() < 200 { l.faults.push(Fault { msg: msg.clone(), at: l.at.clone() }) }
@@ -29,15 +59,33 @@ priv const SCALARS: [str; 23] = ["Int", "Float", "String", "Boolean", "ID", "Emp
     "JSON", "Int8", "Int16", "Int32", "Int64", "Int128", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128", "Bytes"]
 
 priv fn scalar_of(name: str) -> Scalar {
-    match name { "Int" => .Int, "Float" => .Float, "String" => .Str, "Boolean" => .Bool, "ID" => .Id, _ => .Any }
+    match name {
+        "Int" => .Int, "Float" => .Float, "String" => .Str, "Boolean" => .Bool, "ID" => .Id,
+        "Email" => .Email, "PhoneNumber" => .Phone, "Date" | "DateTime" => .Moment, "Url" => .Url, "Bytes" => .Bytes,
+        "Int8" => .Whole { bits: 8, signed: true }, "Int16" => .Whole { bits: 16, signed: true }, "Int32" => .Whole { bits: 32, signed: true },
+        "Int64" => .Whole { bits: 64, signed: true }, "Int128" => .Whole { bits: 128, signed: true },
+        "UInt8" => .Whole { bits: 8, signed: false }, "UInt16" => .Whole { bits: 16, signed: false }, "UInt32" => .Whole { bits: 32, signed: false },
+        "UInt64" => .Whole { bits: 64, signed: false }, "UInt128" => .Whole { bits: 128, signed: false },
+        _ => .Any,
+    }
+}
+
+/// Directives of Apollo Federation. They mean something to the router, not to this server.
+fn federation(name: str) -> bool {
+    match name {
+        "key" | "shareable" | "tag" | "external" | "requires" | "provides" | "inaccessible" | "override" | "composeDirective" | "interfaceObject" | "extends" => true,
+        _ => false,
+    }
 }
 
 /// Reads and checks a configuration made of one or more files.
 pub fn load(files: Vec<File>) -> Schema needs { std.sys.Env } fails { Invalid } {
-    let l = Loader { type_at: Map.new() }
+    // Pipe 0 does nothing. The engine uses it for sources that need no pipe.
+    let l = Loader { type_at: Map.new(), def_at: Map.new(), pipes: [[]], protos: rpc.load([]) catch { _ => fail Invalid { faults: [] } } }
     let schemas: Vec<gql.SchemaDef> = []
     let defs: Vec<gql.TypeDef> = []
     for f in files {
+        if !(f.kind is .Config) { continue }
         try {
             let sdl = gql.parse_sdl(f.text)?
             let gql.Sdl { schemas: s, types: t } = move sdl
@@ -47,6 +95,7 @@ pub fn load(files: Vec<File>) -> Schema needs { std.sys.Env } fails { Invalid } 
     }
     if l.faults.len() > 0 { fail Invalid { faults: l.faults } }
 
+    let ids: Vec<str> = []
     for s in schemas {
         for d in s.directives {
             l.in("schema")
@@ -56,53 +105,80 @@ pub fn load(files: Vec<File>) -> Schema needs { std.sys.Env } fails { Invalid } 
                 "upstream" => l.read_upstream(d),
                 // Read below, because it can refer to variables of any @server.
                 "telemetry" => (),
-                "link" => l.fault("@${d.name} is not supported yet"),
+                "link" => if l.read_link(d) is .Some(x) {
+                    if x.id is .Some(id) { if ids.contains(id) { l.fault("the id '$id' is used twice") }; ids.push(id.clone()) }
+                },
                 _ => l.fault("unknown directive @${d.name}"),
             }
             l.out()
             l.out()
         }
+        for r in s.roots {
+            match r.kind {
+                .Query => l.query_name = r.name.clone(),
+                .Mutation => l.mutation_name = r.name.clone(),
+                .Subscription => l.fault("subscriptions are not supported"),
+            }
+        }
+    }
+    let certs: Vec<File> = []
+    let operations: Vec<File> = []
+    let protos: Vec<rpc.File> = []
+    for f in files {
+        match f.kind {
+            .Config | .Grpc => (),
+            .Script => { if !l.scripts.is_empty() { l.at = ["schema.@link"]; l.fault("Only one script link is allowed"); l.at = [] }; l.scripts.push(f.clone()) }
+            .Protobuf => protos.push(rpc.File { name: f.name.clone(), text: f.text.clone() }),
+            .Cert | .Key => certs.push(f.clone()),
+            .Operation => operations.push(f.clone()),
+            .Htpasswd | .Jwks => l.read_login(f),
+        }
+    }
+
+    if !protos.is_empty() || files.find_index({ f => f.kind is .Grpc }) is .Some(_) {
+        l.linked = true
+        l.protos = rpc.load(protos) catch { rpc.Bad { msg } => { l.faults.push(Fault { msg, at: [] }); rpc.load([]) catch { _ => fail Invalid { faults: [] } } } }
+        for f in files { for d in f.descriptors { l.protos.add_descriptors(d) catch { rpc.Bad { msg } => { l.faults.push(Fault { msg: "${f.name}: $msg", at: [] }) } } } }
     }
 
     for s in schemas { for d in s.directives { if d.name == "telemetry" { l.in("schema"); l.in("@telemetry"); l.read_telemetry(d); l.out(); l.out() } } }
 
     defs = merge(mut l, move defs)
+    for i in 0..defs.len() { l.def_at.insert(defs[i].name.clone(), i) }
     for d in defs { l.declare(d) }
     for name in SCALARS { l.builtin(name) }
     l.declare_meta()
-    for d in defs { l.fill(d) }
+    l.defs = defs
+    for i in 0..l.defs.len() { let d = l.defs[i].clone(); l.fill(d, i) }
+    l.relate()
 
-    let query_name = "Query"
-    let mutation_name = "Mutation"
-    let named_mutation = false
-    for s in schemas {
-        for r in s.roots {
-            match r.kind {
-                .Query => query_name = r.name.clone(),
-                .Mutation => { mutation_name = r.name.clone(); named_mutation = true }
-                .Subscription => l.fault("subscriptions are not supported"),
-            }
-        }
-    }
-    let query = l.root(query_name, true)
-    let mutation = l.root(mutation_name, named_mutation)
+    let named_mutation = l.mutation_name != "Mutation" || schemas.find_index({ s => s.roots.find_index({ r => r.kind is .Mutation }) is .Some(_) }) is .Some(_)
+    let query = l.root(l.query_name.clone(), true)
+    let mutation = l.root(l.mutation_name.clone(), named_mutation)
     if l.faults.is_empty() {
         // Sources refer to other types, so they come after every type is known.
-        for d in defs { l.sources(d, [query, mutation]) }
+        l.sources([query, mutation])
         // A source that was refused would be reported a second time as missing.
         if l.faults.is_empty() {
-            if query is .Some(q) { l.check_resolvers(q) }
+            l.check_replies()
+            if query is .Some(q) { l.check_resolvers(q); if l.server.federation { l.federate(q) } }
             if mutation is .Some(m) { l.check_resolvers(m) }
         }
         l.check_input_cycles()
         l.mark_grouping()
-        l.warn_unchecked()
     }
+    let rests: Vec<Rest> = []
+    for f in operations { l.read_operations(f, mut rests) }
     if l.faults.len() > 0 { fail Invalid { faults: l.faults } }
     let .Some(q) = query else { fail Invalid { faults: l.faults } }
     let meta = l.meta_fields()
-    let Loader { types, type_at, server, upstream, hosts, telemetry, https, exprs, warnings, .. } = move l
-    Schema { types, type_at, query: q, mutation, server, upstream, hosts, telemetry, https, exprs, meta, warnings }
+    // As in Tailcall, upstreams learn who is asking once a field is protected.
+    if !l.guards.is_empty() && !l.upstream.allowed_headers.contains("authorization") { l.upstream.allowed_headers.push("authorization") }
+    let Loader { types, type_at, server, upstream, hosts, telemetry, https, graphqls, grpcs, exprs, pipes, paths, names, merges, guards, providers, scripts, protos, warnings, .. } = move l
+    Schema {
+        types, type_at, query: q, mutation, server, upstream, hosts, telemetry, https, graphqls, grpcs, exprs, pipes, paths, names, merges, guards,
+        providers, scripts, protos, certs, rests, meta, warnings,
+    }
 }
 
 /// Joins `extend type` and types split over several files.
@@ -124,14 +200,37 @@ priv fn merge(mut l: Loader, move defs: Vec<gql.TypeDef>) -> Vec<gql.TypeDef> {
     out
 }
 
+/// A field that two files define counts once. The later one adds its directives.
+priv fn add_fields(mut fields: Vec<gql.FieldDef>, move more: Vec<gql.FieldDef>) {
+    let before = fields.len()
+    for f in move more {
+        let same: Option<u64> = .None
+        for i in 0..before { if fields[i].name == f.name && fields[i].ty.name == f.ty.name && fields[i].ty.wrap == f.ty.wrap { same = .Some(i) } }
+        let .Some(i) = same else { fields.push(f); continue }
+        let gql.FieldDef { directives, args, .. } = move f
+        for x in move directives { fields[i].directives.retain({ o => o.name != x.name }); fields[i].directives.push(x) }
+        for a in move args { if fields[i].args.find_index({ o => o.name == a.name }) is .None { fields[i].args.push(a) } }
+    }
+}
+
 priv fn join(move a: gql.Body, move b: gql.Body) -> (gql.Body, bool) {
     match (move a, move b) {
-        (.Object { implements, fields }, .Object { fields: more, .. }) => {
-            for f in move more { fields.push(f) }
+        (.Object { implements, fields }, .Object { implements: also, fields: more }) => {
+            for x in move also { if !implements.contains(x) { implements.push(x) } }
+            add_fields(mut fields, move more)
             (.Object { implements, fields }, true)
         }
-        (.Input(fields), .Input(more)) => { for f in move more { fields.push(f) }; (.Input { fields }, true) }
-        (.Enum(values), .Enum(more)) => { for v in move more { values.push(v) }; (.Enum { values }, true) }
+        (.Interface { implements, fields }, .Interface { implements: also, fields: more }) => {
+            for x in move also { if !implements.contains(x) { implements.push(x) } }
+            add_fields(mut fields, move more)
+            (.Interface { implements, fields }, true)
+        }
+        (.Union(members), .Union(more)) => { for m in move more { if !members.contains(m) { members.push(m) } }; (.Union { members }, true) }
+        (.Input(fields), .Input(more)) => {
+            for f in move more { if fields.find_index({ o => o.name == f.name && o.ty.name == f.ty.name && o.ty.wrap == f.ty.wrap }) is .None { fields.push(f) } }
+            (.Input { fields }, true)
+        }
+        (.Enum(values), .Enum(more)) => { for v in move more { if values.find_index({ o => o.name == v.name }) is .None { values.push(v) } }; (.Enum { values }, true) }
         (.Scalar, .Scalar) => (.Scalar, true),
         (x, _) => (x, false),
     }
@@ -144,7 +243,7 @@ fn Loader.add(mut l: Loader, move t: Type) {
 
 fn Loader.builtin(mut l: Loader, name: str) {
     if l.type_at.contains(name) { return }
-    l.add(Type { name: name.clone(), desc: .None, kind: .Scalar, scalar: scalar_of(name), field_at: Map.new() })
+    l.add(Type { name: name.clone(), desc: .None, kind: .Scalar, scalar: scalar_of(name), field_at: Map.new(), members: Map.new() })
 }
 
 fn Loader.declare(mut l: Loader, d: gql.TypeDef) {
@@ -152,20 +251,26 @@ fn Loader.declare(mut l: Loader, d: gql.TypeDef) {
     if d.name.starts_with("__") { l.fault("names that start with two underscores are reserved") }
     let kind: Kind = match d.body {
         .Scalar => .Scalar,
-        .Object { implements, .. } => {
-            if implements.len() > 0 { l.fault("interfaces are not supported yet") }
-            .Object
-        }
+        .Object { .. } => .Object,
         .Enum(_) => .Enum,
         .Input(_) => .Input,
-        .Interface(_) => { l.fault("interfaces are not supported yet"); .Object }
-        .Union(_) => { l.fault("unions are not supported yet"); .Object }
+        .Interface { .. } => .Interface,
+        .Union(_) => .Union,
+    }
+    if kind is .Enum || kind is .Input || kind is .Object || kind is .Interface || kind is .Union {
+        for name in ["Int", "Float", "String", "Boolean", "ID"] { if d.name == name { l.fault("'$name' is a scalar of GraphQL itself") } }
     }
     for x in d.directives {
-        if x.name == "specifiedBy" && kind is .Scalar { continue }
-        l.fault("@${x.name} is not supported on a type")
+        let good = match x.name {
+            "specifiedBy" => kind is .Scalar,
+            "addField" | "cache" => kind is .Object,
+            "protected" => { if kind is .Input { l.fault("Input types can not be protected") }; kind is .Object || kind is .Input }
+            "http" | "expr" | "call" | "graphQL" | "grpc" | "js" => kind is .Object,
+            _ => federation(x.name),
+        }
+        if !good { l.fault("@${x.name} is not supported on this type") }
     }
-    l.add(Type { name: d.name.clone(), desc: d.desc.clone(), kind, scalar: scalar_of(d.name), field_at: Map.new() })
+    l.add(Type { name: d.name.clone(), desc: d.desc.clone(), kind, scalar: scalar_of(d.name), field_at: Map.new(), members: Map.new() })
     l.out()
 }
 
@@ -175,7 +280,7 @@ fn Loader.ty(mut l: Loader, t: gql.TypeRef, input: bool) -> Ty {
         return Ty { base: 0, wrap: t.wrap }
     }
     let kind = l.types[base.to_u64()].kind
-    if input && kind is .Object { l.fault("'${t.name}' is not an input type") }
+    if input && kind.composite() { l.fault("'${t.name}' is not an input type") }
     if !input && kind is .Input { l.fault("'${t.name}' is an input type") }
     Ty { base, wrap: t.wrap }
 }
@@ -185,7 +290,10 @@ fn Loader.inputs(mut l: Loader, defs: Vec<gql.InputDef>) -> Vec<Input> {
     for a in defs {
         l.in(a.name)
         if out.find_index({ x => x.name == a.name }) is .Some(_) { l.fault("defined twice") }
-        for d in a.directives { if d.name != "deprecated" { l.fault("@${d.name} is not supported on an argument") } }
+        for d in a.directives {
+            if d.name == "protected" { l.fault("Input types can not be protected") }
+            else if d.name != "deprecated" && !federation(d.name) { l.fault("@${d.name} is not supported on an argument") }
+        }
         out.push(Input { name: a.name.clone(), desc: a.desc.clone(), ty: l.ty(a.ty, true), default: a.default.clone() })
         l.out()
     }
@@ -197,26 +305,16 @@ priv fn reason(d: gql.Directive) -> str {
     "No longer supported"
 }
 
-fn Loader.fill(mut l: Loader, d: gql.TypeDef) {
+fn Loader.fill(mut l: Loader, d: gql.TypeDef, def: u64) {
     let .Some(me) = l.type_at.lookup(d.name) else { return }
     let i = me.to_u64()
     l.in(d.name)
     match d.body {
-        .Object { fields, .. } => {
+        .Object { fields, .. } | .Interface { fields, .. } => {
             if fields.is_empty() { l.fault("a type needs at least one field") }
-            for f in fields {
-                l.in(f.name)
-                if f.name.starts_with("__") { l.fault("names that start with two underscores are reserved") }
-                let args = l.inputs(f.args)
-                let ty = l.ty(f.ty, false)
-                let deprecated: Option<str> = .None
-                for x in f.directives { if x.name == "deprecated" { deprecated = .Some(reason(x)) } }
-                if l.types[i].field_at.contains(f.name) { l.fault("defined twice") }
-                let n = l.types[i].fields.len().to_u32()
-                l.types[i].field_at.insert(f.name.clone(), n)
-                l.types[i].fields.push(Field { name: f.name.clone(), desc: f.desc.clone(), args, ty, source: .Parent, deprecated })
-                l.out()
-            }
+            for k in 0..fields.len() { l.fill_field(fields[k], me, def, k) }
+            for x in d.directives { if x.name == "addField" { l.in("@addField"); l.add_field(x, d, me, def); l.out() } }
+            if l.types[i].fields.is_empty() && !fields.is_empty() { l.fault("every field of the type is left out") }
         }
         .Input(fields) => {
             if fields.is_empty() { l.fault("an input needs at least one field") }
@@ -227,15 +325,169 @@ fn Loader.fill(mut l: Loader, d: gql.TypeDef) {
             if values.is_empty() { l.fault("an enum needs at least one value") }
             for v in values {
                 let deprecated: Option<str> = .None
+                let aliases: Vec<str> = []
+                if l.types[i].values.find_index({ o => o.name == v.name }) is .Some(_) { l.fault("value '${v.name}' is defined twice") }
                 for x in v.directives {
-                    if x.name == "deprecated" { deprecated = .Some(reason(x)) } else { l.fault("@${x.name} is not supported on an enum value") }
+                    match x.name {
+                        "deprecated" => deprecated = .Some(reason(x)),
+                        "alias" => for a in x.args { if a.name == "options" { aliases = l.texts(a) } else { l.fault("unknown option '${a.name}'") } },
+                        _ => if !federation(x.name) { l.fault("@${x.name} is not supported on an enum value") },
+                    }
                 }
-                l.types[i].values.push(EnumValue { name: v.name.clone(), desc: v.desc.clone(), deprecated })
+                l.types[i].values.push(EnumValue { name: v.name.clone(), desc: v.desc.clone(), deprecated, aliases })
             }
         }
         _ => (),
     }
     l.out()
+}
+
+priv fn Loader.fill_field(mut l: Loader, f: gql.FieldDef, me: u32, def: u64, k: u64) {
+    let i = me.to_u64()
+    l.in(f.name)
+    if f.name.starts_with("__") && !l.types[i].meta { l.fault("names that start with two underscores are reserved") }
+    let args = l.inputs(f.args)
+    let ty = l.ty(f.ty, false)
+    let deprecated: Option<str> = .None
+    let tag: Option<str> = .None
+    let name = f.name.clone()
+    let omit = false
+    for x in f.directives {
+        l.in("@${x.name}")
+        match x.name {
+            "deprecated" => deprecated = .Some(reason(x)),
+            "omit" => omit = true,
+            "modify" => for a in x.args {
+                if a.name == "name" { if !(a.value is .Null) { name = l.str(a) } } else if a.name == "omit" { omit = l.bool(a) } else { l.fault("unknown option '${a.name}'") }
+            },
+            "discriminate" => {
+                tag = .Some("type")
+                for a in x.args { if a.name == "field" { if !(a.value is .Null) { tag = .Some(l.str(a)) } } else { l.fault("unknown option '${a.name}'") } }
+                if tag == .Some("") { l.fault("The `field` cannot be an empty string for the `@discriminate` of type ${f.ty.name}") }
+                if !l.types[ty.base.to_u64()].kind.abstract() { l.fault("'${f.ty.name}' is not a union or an interface") }
+            }
+            _ => (),
+        }
+        l.out()
+    }
+    if l.types[i].members.contains(f.name) { l.fault("defined twice") }
+    l.types[i].members.insert(f.name.clone(), ty)
+    if !omit { l.put(me, Field { name, path: [f.name.clone()], desc: f.desc.clone(), args, ty, source: .Parent, deprecated, tag }, Work { ty: me, field: 0, def, from: k, path: .None }) }
+    l.out()
+}
+
+priv fn Loader.put(mut l: Loader, me: u32, move f: Field, move w: Work) {
+    let i = me.to_u64()
+    if f.name.is_empty() { l.fault("a field needs a name") }
+    if l.types[i].field_at.contains(f.name) { l.fault("'${f.name}' is defined twice") }
+    w.field = l.types[i].fields.len()
+    l.types[i].field_at.insert(f.name.clone(), w.field.to_u32())
+    l.types[i].fields.push(f)
+    l.work.push(w)
+}
+
+priv fn index_of(s: str) -> bool { std.num.parse_u64(s) catch { _ => return false }; true }
+
+/// `@addField(name, path)`: a field that is found further down, or through another field.
+priv fn Loader.add_field(mut l: Loader, x: gql.Directive, d: gql.TypeDef, me: u32, def: u64) {
+    let name = ""
+    let path: Vec<str> = []
+    for a in x.args {
+        match a.name { "name" => name = l.str(a), "path" => path = l.texts(a), _ => l.fault("unknown option '${a.name}'") }
+    }
+    if path.is_empty() { l.fault("path must name at least one field"); return }
+    let from: u64 = 0
+    let first: Option<view gql.FieldDef> = .None
+    let fields = fields_of(d.body)
+    for k in 0..fields.len() { if fields[k].name == path[0] { from = k; first = .Some(fields[k]) } }
+    let .Some(f) = first else { l.fault("Cannot add field: no field '${path[0]}' in '${d.name}'"); return }
+    let args = l.inputs(f.args)
+    let whole = l.ty(f.ty, false)
+    let required = f.ty.wrap.required()
+    for k in 1..path.len() {
+        if index_of(path[k]) {
+            if !whole.wrap.is_list() { l.fault("'${path[k]}' in the path does not follow a list"); return }
+            whole = Ty { base: whole.base, wrap: whole.wrap.item() }
+            required = false
+            continue
+        }
+        let t = l.types[whole.base.to_u64()].name.clone()
+        let at = l.def_at.lookup(t)
+        let found: Option<gql.FieldDef> = .None
+        if at is .Some(i) { for g in fields_of(l.defs_view(i).body) { if g.name == path[k] { found = .Some(g.clone()) } } }
+        let .Some(g) = found else { l.fault("Cannot add field: no field '${path[k]}' in '$t'"); return }
+        for q in g.directives {
+            match q.name { "http" | "graphQL" | "grpc" | "call" | "expr" | "js" => { l.fault("Cannot add field: '${path[k]}' in the path has a source of its own, @${q.name}"); return }, _ => () }
+        }
+        let next = l.ty(g.ty, false)
+        if !next.wrap.required() { required = false }
+        whole = Ty { base: next.base, wrap: nest(whole.wrap, next.wrap) }
+    }
+    if !required { whole = Ty { base: whole.base, wrap: whole.wrap.nullable() } }
+    l.put(me, Field { name, path: path.clone(), desc: .None, args, ty: whole, source: .Parent, deprecated: .None }, Work { ty: me, field: 0, def, from, path: .Some(path) })
+}
+
+/// The type of a field inside the items of a list: the lists outside come first.
+priv fn nest(outer: gql.Wrap, inner: gql.Wrap) -> gql.Wrap {
+    if outer.depth == 0 { return inner }
+    let depth = outer.depth + inner.depth
+    if depth > gql.MAX_LISTS { return inner }
+    let low = outer.nonnull & ((1u16 << outer.depth.to_u16()) - 1)
+    gql.Wrap { depth, nonnull: low | (inner.nonnull << outer.depth.to_u16()) }
+}
+
+fn fields_of(b: gql.Body) -> Vec<gql.FieldDef> {
+    match b { .Object { fields, .. } | .Interface { fields, .. } => fields.clone(), _ => [] }
+}
+
+priv fn Loader.defs_view(l: Loader, i: u64) -> view gql.TypeDef { l.defs[i] }
+
+/// Connects interfaces and unions with the objects behind them.
+priv fn Loader.relate(mut l: Loader) {
+    for i in 0..l.defs.len() {
+        let d = l.defs[i].clone()
+        let .Some(me) = l.type_at.lookup(d.name) else { continue }
+        l.in(d.name)
+        let implements: Vec<str> = match d.body { .Object { implements, .. } | .Interface { implements, .. } => implements.clone(), _ => [] }
+        for name in implements {
+            let .Some(t) = l.type_at.lookup(name) else { l.fault("Undeclared type '$name' was found"); continue }
+            if !(l.types[t.to_u64()].kind is .Interface) { l.fault("'$name' is not an interface"); continue }
+            l.types[me.to_u64()].interfaces.push(t)
+            if d.body is .Object { .. } { l.types[t.to_u64()].possible.push(me) }
+            for k in 0..l.types[t.to_u64()].fields.len() {
+                let want = l.types[t.to_u64()].fields[k].name.clone()
+                if !l.types[me.to_u64()].field_at.contains(want) { l.fault("field '$want' of interface '$name' is missing") }
+            }
+        }
+        if d.body is .Union { .. } {
+            let seen: Vec<str> = [d.name.clone()]
+            let out: Vec<u32> = []
+            l.union_members(d, mut seen, mut out)
+            l.types[me.to_u64()].possible = out
+        }
+        l.out()
+    }
+    for i in 0..l.types.len() {
+        if l.types[i].kind is .Interface && l.types[i].possible.is_empty() {
+            for w in l.work { if l.types[w.ty.to_u64()].fields[w.field].ty.base.to_u64() == i { l.at = [l.types[i].name.clone()]; l.fault("no type implements this interface"); l.at = []; break } }
+        }
+    }
+}
+
+/// A union may contain other unions, which Tailcall allows.
+priv fn Loader.union_members(mut l: Loader, d: gql.TypeDef, mut seen: Vec<str>, mut out: Vec<u32>) {
+    let .Union(members) = d.body else { return }
+    for m in members {
+        let .Some(t) = l.type_at.lookup(m) else { l.fault("Undeclared type '$m' was found"); continue }
+        match l.types[t.to_u64()].kind {
+            .Object => if !out.contains(t) { out.push(t) },
+            .Union => if seen.contains(m) { l.fault("union '$m' contains itself") } else {
+                seen.push(m.clone())
+                if l.def_at.lookup(m) is .Some(i) { let inner = l.defs[i].clone(); l.union_members(inner, mut seen, mut out) }
+            },
+            _ => l.fault("'$m' is not an object type"),
+        }
+    }
 }
 
 fn Loader.root(mut l: Loader, name: str, required: bool) -> Option<u32> {
@@ -247,42 +499,116 @@ fn Loader.root(mut l: Loader, name: str, required: bool) -> Option<u32> {
 }
 
 /// Reads the directives that say where each field's data comes from.
-fn Loader.sources(mut l: Loader, d: gql.TypeDef, roots: Vec<Option<u32>>) needs { std.sys.Env } {
-    let .Some(me) = l.type_at.lookup(d.name) else { return }
-    if !(d.body is .Object { .. }) { return }
-    let fields: Vec<gql.FieldDef> = if d.body is .Object { fields, .. } { fields.clone() } else { [] }
-    l.in(d.name)
-    for k in 0..fields.len() {
-        let f = fields[k]
+priv fn Loader.sources(mut l: Loader, roots: Vec<Option<u32>>) needs { std.sys.Env } {
+    let work = std.mem.replace(mut l.work, [])
+    for w in work {
+        let d = l.defs[w.def].clone()
+        let fields = fields_of(d.body)
+        let f = fields[w.from]
+        let me = w.ty.to_u64()
+        l.in(d.name)
         l.in(f.name)
-        let source: Source = .Parent
-        for x in f.directives {
-            if x.name == "deprecated" { continue }
-            l.in("@${x.name}")
-            let scope = Scope { parent: me, args: l.types[me.to_u64()].fields[k].args.clone() }
-            let found: Option<Source> = match x.name {
-                "http" => l.read_http(x, scope),
-                "expr" => l.read_expr(x, scope),
-                "call" | "grpc" | "graphQL" | "js" | "cache" | "protected" | "modify" | "omit" | "addField" | "discriminate" => {
-                    l.fault("@${x.name} is not supported yet")
-                    .None
-                }
-                _ => { l.fault("unknown directive @${x.name}"); .None }
-            }
-            if found is .Some(s) {
-                if !(source is .Parent) { l.fault("more than one source for a field is not supported yet") }
-                source = s
-            }
-            l.out()
+        let args = l.types[me].fields[w.field].args.clone()
+        let source = l.source_of(f.directives, Scope { parent: w.ty, args }, 0) ?? Source.Parent
+        if w.path is .Some(path) { source = l.through(source, path, f.ty.wrap) }
+        let keep: Option<u64> = .None
+        for x in d.directives { if x.name == "cache" { keep = .Some(l.max_age(x)) } }
+        for x in f.directives { if x.name == "cache" { keep = .Some(l.max_age(x)) } }
+        if keep is .Some(ms) { l.keep(source, ms) }
+        if !(l.types[me].kind is .Interface) {
+            let guard = l.guard(d, f)
+            l.types[me].fields[w.field].guard = guard
         }
-        if source is .Parent && roots.contains(.Some(me)) {
-            let ty = l.types[me.to_u64()].fields[k].ty
+        if source is .Parent && roots.contains(.Some(w.ty)) {
+            let ty = l.types[me].fields[w.field].ty
             if l.types[ty.base.to_u64()].kind is .Object && !ty.wrap.is_list() { source = .Group }
         }
-        l.types[me.to_u64()].fields[k].source = source
+        l.types[me].fields[w.field].source = source
+        l.out()
         l.out()
     }
-    l.out()
+    // Entities of Apollo Federation have their source on the type.
+    for i in 0..l.defs.len() {
+        let d = l.defs[i].clone()
+        let .Some(me) = l.type_at.lookup(d.name) else { continue }
+        l.in(d.name)
+        let found = l.source_of(d.directives, Scope { parent: me, args: [] }, 0)
+        if found is .Some(_) { l.types[me.to_u64()].entity = found }
+        l.out()
+    }
+}
+
+/// What `@addField` reads from a source: the rest of its path.
+priv fn Loader.through(mut l: Loader, source: Source, path: Vec<str>, first: gql.Wrap) -> Source {
+    let rest: Vec<str> = if source is .Parent { path.clone() } else { path.slice(1, path.len()) }
+    if rest.is_empty() { return source }
+    let ops: Vec<Op> = match source { .Http(at) => [.Http { at }], .Expr(at) => [.Expr { at }], .Pipe(at) => l.pipes[at.to_u64()].clone(), _ => [] }
+    l.paths.push(rest)
+    ops.push(.Take { at: l.paths.len().to_u32() - 1 })
+    l.pipe(ops)
+}
+
+fn Loader.pipe(mut l: Loader, move ops: Vec<Op>) -> Source {
+    if ops.len() == 1 {
+        if ops[0] is .Http(at) { return .Http { at } }
+        if ops[0] is .Expr(at) { return .Expr { at } }
+    }
+    l.pipes.push(ops)
+    .Pipe { at: l.pipes.len().to_u32() - 1 }
+}
+
+priv fn Loader.max_age(mut l: Loader, x: gql.Directive) -> u64 {
+    let ms: u64 = 0
+    for a in x.args { if a.name == "maxAge" { ms = l.int(a, 31_536_000_000) } else { l.fault("unknown option '${a.name}'") } }
+    if ms == 0 { l.fault("@cache needs a maxAge above 0, in milliseconds") }
+    ms
+}
+
+priv fn Loader.keep(mut l: Loader, source: Source, ms: u64) {
+    match source {
+        .Http(at) => l.https[at.to_u64()].keep_ms = ms,
+        .Pipe(at) => {
+            let ops = l.pipes[at.to_u64()].clone()
+            for o in ops {
+                match o {
+                    .Http(i) => l.https[i.to_u64()].keep_ms = ms,
+                    .Merge(m) => { let parts = l.merges[m.to_u64()].clone(); for p in parts { l.keep(.Pipe { at: p }, ms) } }
+                    _ => (),
+                }
+            }
+        }
+        _ => (),
+    }
+}
+
+priv fn Loader.note_guard(mut l: Loader, list: Vec<gql.Directive>, mut ids: Vec<str>, mut found: bool) {
+    for x in list {
+        if x.name != "protected" { continue }
+        found = true
+        for a in x.args {
+            if a.name != "id" { l.fault("unknown option '${a.name}'"); continue }
+            if !(a.value is .Null) { for t in l.texts(a) { if !ids.contains(t) { ids.push(t.clone()) } } }
+        }
+    }
+}
+
+/// Who may read a field: what its type, the field itself and the type of its value ask for.
+priv fn Loader.guard(mut l: Loader, d: gql.TypeDef, f: gql.FieldDef) -> Option<u32> {
+    let found = false
+    let ids: Vec<str> = []
+    l.note_guard(d.directives, mut ids, mut found)
+    l.note_guard(f.directives, mut ids, mut found)
+    if l.def_at.lookup(f.ty.name) is .Some(i) { let out = l.defs[i].directives.clone(); l.note_guard(out, mut ids, mut found) }
+    if !found { return .None }
+    if l.providers.is_empty() { l.fault("@protected operator is used but there is no @link definitions for auth providers"); return .None }
+    let list: Vec<u32> = []
+    for id in ids {
+        if l.providers.find_index({ p => p.id == id }) is .Some(i) { list.push(i.to_u32()) } else { l.fault("Auth provider $id not found") }
+    }
+    if list.is_empty() { for i in 0..l.providers.len() { list.push(i.to_u32()) } }
+    let at = l.guards.find_index({ g => g == list }) ?? l.guards.len()
+    if at == l.guards.len() { l.guards.push(list) }
+    .Some(at.to_u32())
 }
 
 /// Every root field needs a source. A field that only groups others passes the duty on to them.
@@ -306,26 +632,6 @@ fn Loader.check_resolvers(mut l: Loader, root: u32) {
     }
 }
 
-/// Tailcall checks what is inside these scalars, and this server does not.
-fn Loader.warn_unchecked(mut l: Loader) {
-    let used: Vec<str> = []
-    for t in l.types {
-        if t.meta { continue }
-        for f in t.fields {
-            l.unchecked(f.ty.base, mut used)
-            for a in f.args { l.unchecked(a.ty.base, mut used) }
-        }
-        for f in t.inputs { l.unchecked(f.ty.base, mut used) }
-    }
-    if used.len() > 0 { l.warnings.push("values of these scalars are passed on without a check: ${std.text.join(used, ", ")}") }
-}
-
-fn Loader.unchecked(l: Loader, base: u32, mut used: Vec<str>) {
-    let t = l.types[base.to_u64()]
-    if !(t.kind is .Scalar) || !(t.scalar is .Any) || t.name == "JSON" || t.name == "Empty" { return }
-    for name in SCALARS { if t.name == name && !used.contains(t.name) { used.push(t.name.clone()) } }
-}
-
 /// Marks the types that stand for nothing upstream. Repeats until no type is added.
 fn Loader.mark_grouping(mut l: Loader) {
     let more = true
@@ -335,7 +641,7 @@ fn Loader.mark_grouping(mut l: Loader) {
             if !(l.types[i].kind is .Object) || l.types[i].grouping || l.types[i].fields.is_empty() { continue }
             let all = true
             for f in l.types[i].fields {
-                if f.source is .Parent && (f.ty.wrap.is_list() || !l.types[f.ty.base.to_u64()].grouping) { all = false }
+                if f.source is .Parent && (f.path.len() != 1 || f.ty.wrap.is_list() || !l.types[f.ty.base.to_u64()].grouping) { all = false }
             }
             if all { l.types[i].grouping = true; more = true }
         }

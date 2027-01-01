@@ -7,7 +7,7 @@ pub struct Pair { pub name: str, pub value: str }
 enum Esc { None, Path, Query }
 
 /// What a template can refer to.
-struct Scope { args: view tape.Doc, parent: view tape.Doc, node: u32, headers: view Vec<Pair> }
+struct Scope { s: view schema.Schema, args: view tape.Doc, args_at: u32, parent: view tape.Doc, node: u32, headers: view Vec<Pair> }
 
 enum Rendered {
     /// An address needs a value that is null, so there is nothing to ask for.
@@ -15,7 +15,7 @@ enum Rendered {
     Refused { why: str },
     Ready { target: Vec<u8>, headers: Vec<u8>, body: Option<Vec<u8>> },
     /// One key of a batch. `before` and `after` are the other parameters.
-    Keyed { before: Vec<u8>, after: Vec<u8>, pair: Vec<u8>, key: str, headers: Vec<u8> },
+    Keyed { before: Vec<u8>, after: Vec<u8>, pair: Vec<u8>, key: str, headers: Vec<u8>, bodies: bool },
 }
 
 /// Escapes what a client or an upstream supplied. Nothing that separates parts of an address
@@ -51,7 +51,7 @@ priv fn push_expr(mut out: Vec<u8>, x: Scope, of: schema.Var, path: Vec<str>, ho
         else { push_json_string(mut out, value, !(how is .Quoted)) }
         return true
     }
-    let found: Option<u32> = if of is .Args { x.args.path(0, path) } else { x.parent.path(x.node, path) }
+    let found: Option<u32> = if of is .Args { x.args.path(x.args_at, path) } else { x.parent.path(x.node, path) }
     let d: view tape.Doc = if of is .Args { x.args } else { x.parent }
     let .Some(at) = found else {
         if how is .Json || how is .JsonText { out.push_str("null") }
@@ -60,6 +60,7 @@ priv fn push_expr(mut out: Vec<u8>, x: Scope, of: schema.Var, path: Vec<str>, ho
     let kind = d.kind(at)
     match how {
         .Text => push_text(mut out, d, at, esc),
+        .Literal { ty } => if kind is .Null { false } else { push_literal(mut out, x.s, d, at, ty); true },
         .Quoted => if kind is .Str { out.push_bytes(d.raw(at)); true }
             else if kind is .Obj || kind is .Arr { push_json_string(mut out, d.raw(at), false); true }
             else { push_text(mut out, d, at, .None) },
@@ -113,7 +114,7 @@ priv fn push_param(mut out: Vec<u8>, p: schema.Param, x: Scope, mut first: bool)
         if p.value.segs[0] is .Expr { of, path, .. } {
             if !(of is .Headers) {
                 let d: view tape.Doc = if of is .Args { x.args } else { x.parent }
-                let found: Option<u32> = if of is .Args { d.path(0, path) } else { d.path(x.node, path) }
+                let found: Option<u32> = if of is .Args { d.path(x.args_at, path) } else { d.path(x.node, path) }
                 if found is .Some(at) {
                     if d.kind(at) is .Arr {
                         let i = at + 1
@@ -143,7 +144,28 @@ priv fn next_param(mut out: Vec<u8>, key: str, mut first: bool) {
     out.push_str(key)
 }
 
-fn render(h: schema.Http, x: Scope, forward: Vec<str>) -> Rendered {
+/// Writes a JSON object as a form: `a=1&b=x%20y`.
+priv fn push_form(mut out: Vec<u8>, d: tape.Doc) {
+    if !(d.kind(0) is .Obj) { return }
+    let i: u32 = 1
+    while i < d.nodes[0].next {
+        if d.kind(i + 1) is .Null { i = d.nodes[(i + 1).to_u64()].next; continue }
+        if !out.is_empty() { out.push('&') }
+        push_encoded(mut out, std.bytes.of_str(d.text(i) ?? ""))
+        out.push('=')
+        let _ = push_text(mut out, d, i + 1, .Query)
+        i = d.nodes[(i + 1).to_u64()].next
+    }
+}
+
+/// Turns JSON into the message that a method takes.
+fn grpc_body(s: schema.Schema, g: schema.Grpc, text: [u8]) -> Vec<u8> fails { rpc.Bad } {
+    let d = tape.Doc.parse(text.to_vec()) catch { _ => fail rpc.Bad { msg: "the body is not valid JSON" } }
+    try { s.protos.encode_frame(g.input, d, 0)? } catch { rpc.Bad { msg } => fail rpc.Bad { msg: "Failed to parse input according to type ${s.protos.message_name(g.input)}: $msg" } }
+}
+
+/// `question` is the body of a request to another GraphQL server.
+fn render(h: schema.Http, x: Scope, forward: Vec<str>, move question: Option<Vec<u8>>) -> Rendered {
     let target: Vec<u8> = []
     if !push_template(mut target, h.path, x, .Path) { return .Nothing }
     if !h.path.is_const() && climbs(target) { return .Refused { why: "a value does not fit in the address" } }
@@ -160,26 +182,56 @@ fn render(h: schema.Http, x: Scope, forward: Vec<str>) -> Rendered {
     }
 
     let first = true
+    if move question is .Some(q) {
+        if h.speaks is .Graphql(g) { if x.s.graphqls[g.to_u64()].batch { return .Keyed { before: target, after: [], key: tape.name_of(q.clone()), pair: q, headers, bodies: true } } }
+        return .Ready { target, headers, body: .Some(q) }
+    }
+    if h.speaks is .Grpc(i) {
+        let g = x.s.grpcs[i.to_u64()]
+        target = []
+        target.push_str(g.path)
+        push_header(mut headers, "content-type", std.bytes.of_str("application/grpc"))
+        push_header(mut headers, "te", std.bytes.of_str("trailers"))
+        let text: Vec<u8> = []
+        if g.body is .Some(t) { let _ = push_template(mut text, t, x, .None) } else { text.push_str("{}") }
+        if h.batch is .Some(b) {
+            let d = tape.Doc.parse(text.clone()) catch { _ => return .Refused { why: "the body is not valid JSON" } }
+            let key: Vec<u8> = []
+            let .Some(at) = d.get(0, b.path[b.path.len() - 1]) else { return .Refused { why: "the body has no '${b.path[b.path.len() - 1]}' for the batch" } }
+            if !push_text(mut key, d, at, .None) { return .Nothing }
+            return .Keyed { before: target, after: [], pair: text, key: tape.name_of(move key), headers, bodies: true }
+        }
+        let message = try { grpc_body(x.s, g, text)? } catch { rpc.Bad { msg } => return .Refused { why: msg } }
+        return .Ready { target, headers, body: .Some(message) }
+    }
     let keyed: u64 = if h.batch is .Some(b) { b.param } else { std.u64.MAX }
     for i in 0..h.query.len() { if i < keyed { push_param(mut target, h.query[i], x, mut first) } }
     if h.batch is .Some(b) {
+        if b.in_body is .Some(one) {
+            let key: Vec<u8> = []
+            if !push_template(mut key, one, x, .None) { return .Nothing }
+            let pair: Vec<u8> = []
+            if h.body is .Some(t) { let _ = push_template(mut pair, t, x, .None) }
+            return .Keyed { before: target, after: [], pair, key: tape.name_of(move key), headers, bodies: true }
+        }
         let p = h.query[b.param]
-        if p.value.segs[0] is .Expr { path, .. } {
-            let .Some(at) = x.parent.path(x.node, path) else { return .Nothing }
-            let kind = x.parent.kind(at)
+        if p.value.segs[0] is .Expr { of, path, .. } {
+            let d: view tape.Doc = if of is .Args { x.args } else { x.parent }
+            let .Some(at) = d.path(if of is .Args { x.args_at } else { x.node }, path) else { return .Nothing }
+            let kind = d.kind(at)
             if kind is .Null { return .Nothing }
             if kind is .Arr || kind is .Obj { return .Refused { why: "a batch key must be a single value" } }
             let pair: Vec<u8> = []
             pair.push_str(p.key)
             pair.push('=')
-            let _ = push_text(mut pair, x.parent, at, .Query)
+            let _ = push_text(mut pair, d, at, .Query)
             let key: Vec<u8> = []
-            let _ = push_text(mut key, x.parent, at, .None)
+            let _ = push_text(mut key, d, at, .None)
             target.push(if first { '?' } else { '&' })
             first = false
             let after: Vec<u8> = []
             for i in b.param + 1..h.query.len() { push_param(mut after, h.query[i], x, mut first) }
-            return .Keyed { before: target, after, pair, key: std.Vec.into_str_lossy(move key), headers }
+            return .Keyed { before: target, after, pair, key: tape.name_of(move key), headers, bodies: false }
         }
     }
 
@@ -187,6 +239,12 @@ fn render(h: schema.Http, x: Scope, forward: Vec<str>) -> Rendered {
     if h.body is .Some(t) {
         let text: Vec<u8> = []
         let _ = push_template(mut text, t, x, .None)
+        if h.form {
+            let d = tape.Doc.parse(move text) catch { _ => return .Refused { why: "the body is not valid JSON, so it cannot be sent as a form" } }
+            text = []
+            push_form(mut text, d)
+            if h.headers.find_index({ o => o.key == "content-type" }) is .None { push_header(mut headers, "content-type", std.bytes.of_str("application/x-www-form-urlencoded")) }
+        }
         body = .Some(text)
     }
     .Ready { target, headers, body }

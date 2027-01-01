@@ -1,0 +1,235 @@
+/// What surrounds the answers to clients: header lines from upstream replies and for browsers,
+/// lists of queries in one request, and plain HTTP endpoints from `@rest`.
+namespace server
+
+/// What a reply says besides its body.
+struct Extra {
+    /// Its `cache-control`, in lower case. Empty if it has none.
+    cache: str = "",
+    /// Lines that go to the client.
+    lines: str = "",
+    /// Seconds that it may be kept here.
+    fresh: u64 = 0,
+    /// How a gRPC call ended.
+    rpc: Option<RpcEnd> = .None,
+}
+
+/// What an answer may say about caching, from everything that it was made of.
+struct Notes { max_age: u64 = std.u64.MAX, silent: bool = false, private: bool = false, no_cache: bool = false, no_store: bool = false, lines: str = "" }
+
+fn Notes.add(mut n: Notes, e: Extra) {
+    if n.lines.len() + e.lines.len() <= 16_384 { n.lines.push(e.lines) }
+    let age: Option<u64> = .None
+    for part in e.cache.split(",") {
+        let p = part.trim()
+        if p == "private" { n.private = true }
+        else if p == "no-cache" { n.no_cache = true }
+        else if p == "no-store" { n.no_store = true }
+        else if p.starts_with("max-age=") { age = .Some(std.num.parse_u64(p[8..p.len()]) ?? 0) }
+    }
+    if age is .Some(a) { n.max_age = std.num.min(n.max_age, a) } else { n.silent = true }
+}
+
+/// The header lines for an answer.
+fn Notes.text(n: Notes, caching: bool) -> str {
+    let out = n.lines.clone()
+    if !caching { return out }
+    let words: Vec<str> = []
+    if n.no_store { words.push("no-store") }
+    if n.no_cache { words.push("no-cache") }
+    // A reply that says nothing may change at any time.
+    else if !n.no_store && !n.silent && n.max_age != std.u64.MAX { words.push("max-age=${n.max_age}") }
+    if n.private { words.push("private") }
+    if !words.is_empty() { out.push("cache-control: ${std.text.join(words, ", ")}\r\n") }
+    out
+}
+
+/// Reads the lines of a reply that matter here.
+fn read_extra(lines: [u8], s: schema.Schema, caching: bool) -> Extra {
+    let out = Extra {}
+    let age: u64 = 0
+    let bound = false
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = at
+        while end < lines.len() && lines[end] != '\n' { end += 1 }
+        let colon = at
+        while colon < end && lines[colon] != ':' { colon += 1 }
+        if colon < end {
+            let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(lines[at..colon]))
+            let value = std.text.from_utf8_lossy(lines[colon + 1..end]).trim().clone()
+            if schema.header_value(value) {
+                if name == "cache-control" { if out.cache != "" { out.cache.push(",") }; out.cache.push(std.text.ascii_lower_str(value)) }
+                else if name == "age" { age = std.num.parse_u64(value) ?? 0 }
+                else if name == "set-cookie" { bound = true; if s.server.set_cookies { out.lines.push("set-cookie: $value\r\n") } }
+                else if name == "vary" && value.contains("*") { bound = true }
+                else if s.server.experimental.contains(name) { out.lines.push("$name: $value\r\n") }
+            }
+        }
+        at = end + 1
+    }
+    if caching && !bound && out.cache != "" {
+        let shared: Option<u64> = .None
+        let own: u64 = 0
+        for part in out.cache.split(",") {
+            let p = part.trim()
+            if p == "private" || p == "no-cache" || p == "no-store" || p.starts_with("private=") || p.starts_with("no-cache=") { return out }
+            if p.starts_with("max-age=") { own = std.num.parse_u64(p[8..p.len()]) ?? 0 }
+            if p.starts_with("s-maxage=") { shared = .Some(std.num.parse_u64(p[9..p.len()]) ?? 0) }
+        }
+        let limit = std.num.min(shared ?? own, 31_536_000)
+        if limit > age { out.fresh = limit - age }
+    }
+    out
+}
+
+/// The lines that tell a browser whether another site may read the answer.
+fn cors_lines(c: schema.Cors, rx: [u8], head: http.RequestHead) -> str {
+    let out = ""
+    let origin = line_of(rx, head, "origin")
+    if c.origins.contains("*") { out.push("access-control-allow-origin: *\r\n") }
+    else if origin != "" && c.origins.contains(origin) { out.push("access-control-allow-origin: $origin\r\n") }
+    if c.credentials { out.push("access-control-allow-credentials: true\r\n") }
+    if head.method is .Options {
+        if !c.headers.is_empty() { out.push("access-control-allow-headers: ${std.text.join(c.headers, ", ")}\r\n") }
+        out.push("access-control-allow-methods: ${if c.methods.is_empty() { "*" } else { std.text.join(c.methods, ", ") }}\r\n")
+        if c.max_age is .Some(n) { out.push("access-control-max-age: $n\r\n") }
+        if c.private_network && line_of(rx, head, "access-control-request-private-network") == "true" { out.push("access-control-allow-private-network: true\r\n") }
+    } else {
+        let names: Vec<str> = []
+        for n in c.expose { if n != "" { names.push(n.clone()) } }
+        if !names.is_empty() { out.push("access-control-expose-headers: ${std.text.join(names, ", ")}\r\n") }
+    }
+    if !c.vary.is_empty() { out.push("vary: ${std.text.join(c.vary, ", ")}\r\n") }
+    out
+}
+
+fn line_of(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let span = http.header(rx, head, name) catch { _ => return "" }
+    let v = rx[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]
+    if schema.header_value(v) { std.text.from_utf8_lossy(v) } else { "" }
+}
+
+/// Queries that came in one list. The answer goes out when all of them are done.
+struct Bundle { client: u32, gen: u32, left: u64, parts: Vec<Vec<u8>>, lines: str }
+
+const MAX_BUNDLE: u64 = 100
+
+fn Reactor.bundle(mut r: Reactor, s: schema.Schema, i: u32, doc: tape.Doc, headers: Vec<engine.Pair>, baton: Baton) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let count: u64 = 0
+    let at: u32 = 1
+    while at < doc.nodes[0].next { count += 1; at = doc.nodes[at.to_u64()].next }
+    let out = std.bytes.Bytes.new()
+    if count == 0 || count > MAX_BUNDLE {
+        engine.push_problems(mut out, [engine.Problem { msg: if count == 0 { "The list of queries is empty." } else { "The request has more than $MAX_BUNDLE queries." }, pos: .None }])
+        r.respond(s, i, 400, "application/json", out)
+        return
+    }
+    let b = r.bundles.len().to_u32()
+    let fresh = Bundle { client: i, gen: r.clients[i.to_u64()].gen, left: count, parts: Vec.filled(count, []), lines: "" }
+    if !r.free_bundles.is_empty() { b = r.free_bundles.pop() ?? 0; r.bundles[b.to_u64()] = fresh } else { r.bundles.push(fresh) }
+    at = 1
+    for n in 0..count {
+        let body = doc.json(at).to_vec()
+        at = doc.nodes[at.to_u64()].next
+        let copy: Vec<engine.Pair> = []
+        for h in headers { copy.push(engine.Pair { name: h.name.clone(), value: h.value.clone() }) }
+        let guest = Guest { client: i, gen: r.clients[i.to_u64()].gen, trace: baton.trace, bundle: b, part: n.to_u32() }
+        r.operation(s, guest, move body, move copy, Baton { trace: baton.trace, state: baton.state.clone(), baggage: baton.baggage.clone() })
+    }
+}
+
+/// Gives one client its answer, as it is or as a part of a list.
+fn Reactor.answer(mut r: Reactor, s: schema.Schema, g: Guest, status: u16, out: std.bytes.Bytes, lines: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = g.client.to_u64()
+    if g.bundle != NONE {
+        let b = g.bundle.to_u64()
+        r.bundles[b].parts[g.part.to_u64()] = out.view_of().to_vec()
+        if r.bundles[b].lines.len() + lines.len() <= 16_384 && !r.bundles[b].lines.contains(lines) { r.bundles[b].lines.push(lines) }
+        r.bundles[b].left -= 1
+        if r.bundles[b].left > 0 { return }
+        let done = std.mem.replace(mut r.bundles[b], Bundle { client: 0, gen: 0, left: 0, parts: [], lines: "" })
+        r.free_bundles.push(g.bundle)
+        if r.clients[k].gen != done.gen || !(r.clients[k].state is .Waiting) { return }
+        let all = std.bytes.Bytes.new()
+        all.push_byte('[')
+        for n in 0..done.parts.len() { if n > 0 { all.push_byte(',') }; all.push_bytes(done.parts[n]) }
+        all.push_byte(']')
+        // What holds for one part does not hold for the list.
+        for line in done.lines.split("\r\n") { if line != "" && !line.starts_with("cache-control:") { r.clients[k].lines.push(line); r.clients[k].lines.push("\r\n") } }
+        r.respond(s, g.client, 200, "application/json", all)
+        return
+    }
+    if r.clients[k].gen != g.gen || !(r.clients[k].state is .Waiting) { return }
+    r.clients[k].lines.push(lines)
+    if !g.rest { r.respond(s, g.client, status, "application/json", out); return }
+    let d = tape.Doc.parse(out.view_of().to_vec()) catch { _ => { r.respond(s, g.client, 500, "application/json", out); return } }
+    if d.get(0, "errors") is .Some(_) || status != 200 { r.respond(s, g.client, if status == 200 { 500 } else { status }, "application/json", out); return }
+    let plain = std.bytes.Bytes.new()
+    if d.get(0, "data") is .Some(data) {
+        // A single field needs no name around it.
+        let one = d.kind(data) is .Obj && data + 1 < d.nodes[data.to_u64()].next && d.nodes[(data + 2).to_u64()].next == d.nodes[data.to_u64()].next
+        plain.push_bytes(d.json(if one { data + 2 } else { data }))
+    }
+    r.respond(s, g.client, 200, "application/json", plain)
+}
+
+/// Finds the endpoint for a request, and makes the GraphQL request that answers it.
+fn rest_request(s: schema.Schema, method: str, path: str, query: str, body: [u8]) -> Option<Vec<u8>> {
+    if !path.starts_with("/api/") { return .None }
+    let parts: Vec<str> = []
+    for p in path[5..path.len()].clone().split("/") { if p != "" { let text = ""; std.enc.push_percent_decode_lossy(mut text, p); parts.push(text) } }
+    for e in s.rests {
+        if e.method != method || e.path.len() != parts.len() { continue }
+        let given: Vec<(str, str)> = []
+        let fits = true
+        for i in 0..parts.len() {
+            match e.path[i] { .Is(text) => if text != parts[i] { fits = false }, .Var(name) => given.push((name.clone(), parts[i].clone())) }
+        }
+        if !fits { continue }
+        for pair in query.split("&") {
+            if pair == "" { continue }
+            let cut = pair.find("=") ?? pair.len()
+            let key = ""
+            std.enc.push_percent_decode_form_lossy(mut key, pair[0..cut])
+            let value = ""
+            if cut < pair.len() { std.enc.push_percent_decode_form_lossy(mut value, pair[cut + 1..pair.len()]) }
+            for q in e.query { if q.key == key { given.push((q.value.clone(), value.clone())) } }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"query\":")
+        tape.push_string(mut b, e.text)
+        if e.name != "" { b.push_str(",\"operationName\":"); tape.push_string(mut b, e.name) }
+        b.push_str(",\"variables\":{")
+        let first = true
+        for (name, value) in given {
+            if !first { b.push_byte(',') }
+            first = false
+            tape.push_string(mut b, name)
+            b.push_byte(':')
+            let ty = ""
+            for v in e.vars { if v.key == name { ty = v.value.clone() } }
+            push_typed(mut b, value, ty)
+        }
+        if e.body is .Some(name) {
+            if !first { b.push_byte(',') }
+            tape.push_string(mut b, name)
+            b.push_byte(':')
+            let good = try { let _ = tape.Doc.parse(body.to_vec())?; true } catch { _ => false }
+            if good { b.push_bytes(body) } else { b.push_str("null") }
+        }
+        b.push_str("}}")
+        return .Some(std.bytes.Bytes.into_vec(move b))
+    }
+    .None
+}
+
+/// Text from an address, as JSON of the kind that the variable wants.
+priv fn push_typed(mut b: std.bytes.Bytes, value: str, ty: str) {
+    let plain = match ty {
+        "Int" | "Float" => try { let d = tape.Doc.parse_str(value)?; d.kind(0) is .Int || d.kind(0) is .Float } catch { _ => false },
+        "Boolean" => value == "true" || value == "false",
+        _ => false,
+    }
+    if plain { b.push_str(value.trim()) } else { tape.push_string(mut b, value) }
+}

@@ -21,10 +21,11 @@ pub enum Started { Run { run: Run }, Refused { problems: Vec<Problem> } }
 priv const MAX_ENTRIES: u64 = 512
 priv const MAX_VARIANTS: u64 = 16
 
-pub fn Engine.new(s: schema.Schema, limits: Limits, query_limits: gql.Limits) -> Engine {
-    let docs = Docs {}
+pub fn Engine.new(s: schema.Schema, limits: Limits, query_limits: gql.Limits, move js: Vec<script.Engine>) -> Engine {
+    let docs = Docs { script: js }
     let _ = docs.add(parsed("{}"))
     let _ = docs.add(tape.Doc.parse(s.describe()) catch { _ => parsed("{}") })
+    let _ = docs.add(parsed("null"))
     for t in s.exprs { let _ = docs.add(if t.is_const() { parsed(t.text()) } else { parsed("null") }) }
     Engine { docs, at: Map.new(), limits, query_limits }
 }
@@ -33,8 +34,9 @@ priv fn parsed(text: str) -> tape.Doc { tape.Doc.parse_str(text) catch { _ => ta
 
 priv fn refused(msg: str) -> Started { .Refused { problems: [Problem { msg: msg.clone(), pos: .None }] } }
 
-/// Starts the request in `body`, the JSON object that a client posted.
-pub fn Engine.start(mut e: Engine, s: schema.Schema, body: tape.Doc, move headers: Vec<Pair>) -> Started {
+/// Starts the request in `body`, the JSON object that a client posted. `denied` says for every guard of
+/// the configuration why it keeps the client out, if it does.
+pub fn Engine.start(mut e: Engine, s: schema.Schema, body: tape.Doc, move headers: Vec<Pair>, move denied: Vec<Option<str>>) -> Started {
     if !(body.kind(0) is .Obj) { return refused("The request must be a JSON object.") }
     let .Some(query_at) = body.get(0, "query") else { return refused("The request has no query.") }
     let .Some(query) = body.text(query_at) else { return refused("The query must be a string.") }
@@ -85,7 +87,10 @@ pub fn Engine.start(mut e: Engine, s: schema.Schema, body: tape.Doc, move header
     }
     if problem is .Some(bad) { e.plans.release(plan); return .Refused { problems: [bad.clone()] } }
     let p = e.plans.plan(plan)
+    let marks: Vec<(u32, str)> = []
+    for m in p.marks { marks.push((m.step, mark_text(m.directives, vars))) }
     let run = Run {
+        marks, denied,
         plan, args, headers, empty: parsed("{}"), open: Vec.filled(p.steps.len(), 0),
         group_at: Map.new(), call_at: Map.new(), next_root: p.steps[0].first,
     }

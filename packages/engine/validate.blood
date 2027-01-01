@@ -98,11 +98,22 @@ fn Checker.cycles(mut c: Checker, q: gql.Query, at: Map<str, u64>, units: Vec<Un
 
 fn Checker.condition(mut c: Checker, s: schema.Schema, name: str, pos: gql.Pos) -> Option<u32> {
     let .Some(t) = s.find(name) else { c.bad("Unknown type \"$name\".", pos); return .None }
-    if !(s.types[t.to_u64()].kind is .Object) {
+    if !s.types[t.to_u64()].kind.composite() {
         c.bad("Fragment cannot condition on non composite type \"$name\".", pos)
         return .None
     }
     .Some(t)
+}
+
+/// Whether some object can be of both types.
+priv fn overlap(s: schema.Schema, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let x = s.types[a.to_u64()]
+    let y = s.types[b.to_u64()]
+    if x.kind is .Object { return y.possible.contains(a) }
+    if y.kind is .Object { return x.possible.contains(b) }
+    for t in x.possible { if y.possible.contains(t) { return true } }
+    false
 }
 
 /// The definition of a field, with the fields every query type has.
@@ -131,7 +142,7 @@ fn Checker.selections(mut c: Checker, s: schema.Schema, q: gql.Query, sels: u32,
                 }
                 c.arguments(s, f.args, def.args, "field \"${s.types[t.to_u64()].name}.${f.name}\"", "Field \"${f.name}\"", f.pos)
                 let out = s.types[def.ty.base.to_u64()]
-                if out.kind is .Object {
+                if out.kind.composite() {
                     if (f.sels == 0) { c.bad("Field \"${f.name}\" of type \"${s.ty_text(def.ty)}\" must have a selection of subfields.", f.pos) }
                     else { c.selections(s, q, f.sels, def.ty.base) }
                 } else if !(f.sels == 0) {
@@ -143,7 +154,7 @@ fn Checker.selections(mut c: Checker, s: schema.Schema, q: gql.Query, sels: u32,
                 let .Some(i) = q.frags.find_index({ f => f.name == name }) else { c.bad("Unknown fragment \"$name\".", pos); continue }
                 let on = q.frags[i].on.clone()
                 if s.find(on) is .Some(o) {
-                    if o != t && s.types[o.to_u64()].kind is .Object {
+                    if !overlap(s, o, t) && s.types[o.to_u64()].kind.composite() {
                         c.bad("Fragment \"$name\" cannot be spread here as objects of type \"${s.types[t.to_u64()].name}\" can never be of type \"$on\".", pos)
                     }
                 }
@@ -154,7 +165,7 @@ fn Checker.selections(mut c: Checker, s: schema.Schema, q: gql.Query, sels: u32,
                 let inner = t
                 if on is .Some(name) {
                     let .Some(o) = c.condition(s, name, pos) else { continue }
-                    if o != t {
+                    if !overlap(s, o, t) {
                         c.bad("Fragment cannot be spread here as objects of type \"${s.types[t.to_u64()].name}\" can never be of type \"$name\".", pos)
                     }
                     inner = o
@@ -169,6 +180,12 @@ fn Checker.selections(mut c: Checker, s: schema.Schema, q: gql.Query, sels: u32,
 fn Checker.directives(mut c: Checker, s: schema.Schema, list: Vec<gql.Directive>, selection: bool) {
     for i in 0..list.len() {
         let d = list[i]
+        if !selection && d.name == "rest" { continue }
+        if d.name != "skip" && d.name != "include" && selection && !s.graphqls.is_empty() {
+            // It may be for another GraphQL server. The plan finds out if it is not.
+            for a in d.args { c.inner_vars(a.value, schema.Ty { base: std.u32.MAX, wrap: gql.Wrap {} }, a.pos) }
+            continue
+        }
         if d.name != "skip" && d.name != "include" { c.bad("Unknown directive \"@${d.name}\".", d.pos); continue }
         if !selection { c.bad("Directive \"@${d.name}\" may not be used here.", d.pos); continue }
         for j in 0..i { if list[j].name == d.name { c.bad("The directive \"@${d.name}\" can only be used once at this location.", d.pos) } }
@@ -223,7 +240,7 @@ fn Checker.value(mut c: Checker, s: schema.Schema, v: gql.Value, ty: schema.Ty, 
     let good = match t.kind {
         .Enum => if v is .Enum(name) { t.values.find_index({ e => e.name == name }) is .Some(_) } else { false },
         .Input => if v is .Object(fields) { c.object(s, fields, ty.base, pos); return } else { false },
-        .Object => false,
+        .Object | .Interface | .Union => false,
         .Scalar => match t.scalar {
             .Int => if v is .Int(text) { fits_i32(text) } else { false },
             .Float => v is .Int(_) || v is .Float(_),
@@ -231,6 +248,11 @@ fn Checker.value(mut c: Checker, s: schema.Schema, v: gql.Value, ty: schema.Ty, 
             .Bool => v is .Bool(_),
             .Id => v is .Str(_) || v is .Int(_),
             .Any => { c.inner_vars(v, ty, pos); return }
+            _ => match v {
+                .Str(text) => scalar_good(t.scalar, .Str, std.bytes.of_str(text)),
+                .Int(text) => scalar_good(t.scalar, .Int, std.bytes.of_str(text)),
+                _ => false,
+            },
         },
     }
     if !good { c.bad("Expected value of type \"${t.name}\", found ${shown(v)}.", pos) }
@@ -296,7 +318,7 @@ fn Checker.variables(mut c: Checker, s: schema.Schema, op: gql.Operation, usages
         c.directives(s, v.directives, false)
         let ty: Option<schema.Ty> = .None
         if s.find(v.ty.name) is .Some(base) {
-            if s.types[base.to_u64()].kind is .Object { c.bad("Variable \"$$${v.name}\" cannot be non-input type \"${v.ty.name}\".", v.ty.pos) }
+            if s.types[base.to_u64()].kind.composite() { c.bad("Variable \"$$${v.name}\" cannot be non-input type \"${v.ty.name}\".", v.ty.pos) }
             else { ty = .Some(schema.Ty { base, wrap: v.ty.wrap }) }
         } else { c.bad("Unknown type \"${v.ty.name}\".", v.ty.pos) }
         if ty is .Some(t) && v.default is .Some(d) { c.value(s, d, t, false, v.pos) }

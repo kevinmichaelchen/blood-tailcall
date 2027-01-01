@@ -1,0 +1,232 @@
+/// Questions for other GraphQL servers, as text.
+namespace engine
+
+/// Writes `{"query": "query { user(id: 1) { name } }"}` for step `k`.
+fn push_query(mut out: Vec<u8>, s: schema.Schema, g: schema.Graphql, plan: Plan, built: Vec<tape.Doc>, empty: tape.Doc, marks: Vec<(u32, str)>, k: u32, x: Scope) {
+    let q: Vec<u8> = []
+    q.push_str(if g.mutation { "mutation { " } else { "query { " })
+    q.push_str(g.name)
+    let first = true
+    for a in g.args {
+        let value: Vec<u8> = []
+        let _ = push_template(mut value, a.value, x, .None)
+        if value.is_empty() { continue }
+        q.push_str(if first { "(" } else { ", " })
+        first = false
+        q.push_str(a.key)
+        q.push_str(": ")
+        q.append_copy(value)
+    }
+    if !first { q.push(')') }
+    push_marks(mut q, marks, k)
+    push_selection(mut q, s, plan, built, empty, marks, k)
+    q.push_str(" }")
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"query\":")
+    tape.push_string(mut b, q)
+    b.push_byte('}')
+    out.push_bytes(b.view_of())
+}
+
+priv fn push_marks(mut q: Vec<u8>, marks: Vec<(u32, str)>, k: u32) { for (step, text) in marks { if step == k { q.push_str(text) } } }
+
+priv fn push_selection(mut q: Vec<u8>, s: schema.Schema, plan: Plan, built: Vec<tape.Doc>, empty: tape.Doc, marks: Vec<(u32, str)>, k: u32) {
+    let st = plan.steps[k.to_u64()]
+    if !(st.shape is .Object) { return }
+    q.push_str(" {")
+    if st.variants.is_empty() {
+        let before = q.len()
+        push_members(mut q, s, plan, built, empty, marks, st.first, st.last)
+        if q.len() == before { q.push_str(" __typename") }
+    } else {
+        q.push_str(" __typename")
+        for v in st.variants {
+            if v.first == v.last { continue }
+            let inner: Vec<u8> = []
+            push_members(mut inner, s, plan, built, empty, marks, v.first, v.last)
+            if inner.is_empty() { continue }
+            q.push_str(" ... on ")
+            q.push_str(s.types[v.ty.to_u64()].name)
+            q.push_str(" {")
+            q.append_copy(inner)
+            q.push_str(" }")
+        }
+    }
+    q.push_str(" }")
+}
+
+priv fn push_members(mut q: Vec<u8>, s: schema.Schema, plan: Plan, built: Vec<tape.Doc>, empty: tape.Doc, marks: Vec<(u32, str)>, first: u32, last: u32) {
+    let asked: Vec<str> = []
+    for c in first..last {
+        let st = plan.steps[c.to_u64()]
+        if st.shape is .Typename || !(st.source is .Parent) { continue }
+        let .Some(def) = field_of(s, st.owner, st.field) else { continue }
+        q.push(' ')
+        let name = if def.path.is_empty() { st.field.clone() } else { def.path[0].clone() }
+        if st.path.is_empty() {
+            if st.name != name { q.push_str(st.name); q.push_str(": ") } else { asked.push(name.clone()) }
+            q.push_str(name)
+            push_given_args(mut q, s, def, args_of(plan, built, empty, c))
+            push_marks(mut q, marks, c)
+            push_selection(mut q, s, plan, built, empty, marks, c)
+        } else {
+            let open: u64 = 0
+            for i in 0..st.path.len() { if index_name(st.path[i]) { continue }; if i > 0 { q.push_str(" { "); open += 1 }; q.push_str(st.path[i]) }
+            push_selection(mut q, s, plan, built, empty, marks, c)
+            for _ in 0..open { q.push_str(" }") }
+        }
+    }
+    // What the other fields here are made from has to come along too.
+    for c in first..last {
+        let st = plan.steps[c.to_u64()]
+        let names: Vec<Vec<str>> = []
+        value_paths(s, st.source, mut names)
+        for p in names {
+            if asked.contains(p[0]) { continue }
+            let .Some(ty) = s.types[st.owner.to_u64()].members.lookup(p[0]) else { continue }
+            asked.push(p[0].clone())
+            q.push(' ')
+            q.push_str(p[0])
+            push_plain(mut q, s, ty.base, 0)
+        }
+    }
+}
+
+priv fn index_name(s: str) -> bool { std.num.parse_u64(s) catch { _ => return false }; true }
+
+/// Everything simple below a type, for a value that a template uses as a whole.
+priv fn push_plain(mut q: Vec<u8>, s: schema.Schema, t: u32, depth: u64) {
+    let ty = s.types[t.to_u64()]
+    if !ty.kind.composite() { return }
+    q.push_str(" { __typename")
+    if ty.kind is .Object && depth < 3 {
+        for f in ty.fields {
+            if !(f.source is .Parent) || f.path.len() != 1 || f.args.find_index({ a => a.ty.wrap.required() && a.default is .None }) is .Some(_) { continue }
+            if s.types[f.ty.base.to_u64()].kind.composite() && depth == 2 { continue }
+            q.push(' ')
+            q.push_str(f.path[0])
+            push_plain(mut q, s, f.ty.base, depth + 1)
+        }
+    }
+    q.push_str(" }")
+}
+
+/// The ways into the parent that a source reads.
+priv fn value_paths(s: schema.Schema, source: schema.Source, mut out: Vec<Vec<str>>) {
+    match source {
+        .Http(i) => {
+            let h = s.https[i.to_u64()]
+            note_paths(h.path, mut out)
+            for p in h.query { note_paths(p.value, mut out) }
+            for p in h.headers { note_paths(p.value, mut out) }
+            if h.body is .Some(b) { note_paths(b, mut out) }
+            if h.speaks is .Graphql(g) { for a in s.graphqls[g.to_u64()].args { note_paths(a.value, mut out) } }
+            if h.speaks is .Grpc(g) { if s.grpcs[g.to_u64()].body is .Some(b) { note_paths(b, mut out) } }
+        }
+        .Expr(i) => note_paths(s.exprs[i.to_u64()], mut out),
+        .Pipe(p) => for o in s.pipes[p.to_u64()] {
+            match o {
+                .Args(e) | .Expr(e) => note_paths(s.exprs[e.to_u64()], mut out),
+                .Http(h) => value_paths(s, .Http { at: h }, mut out),
+                .Merge(m) => for x in s.merges[m.to_u64()] { value_paths(s, .Pipe { at: x }, mut out) },
+                .Take(t) => if s.pipes[p.to_u64()][0] is .Take(_) { out.push(s.paths[t.to_u64()].clone()) },
+                _ => (),
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn note_paths(t: schema.Template, mut out: Vec<Vec<str>>) { for x in t.segs { if x is .Expr { of, path, .. } { if of is .Value && !path.is_empty() { out.push(path.clone()) } } } }
+
+priv fn push_given_args(mut q: Vec<u8>, s: schema.Schema, def: schema.Field, args: tape.Doc) {
+    let first = true
+    for a in def.args {
+        let .Some(at) = args.get(0, a.name) else { continue }
+        q.push_str(if first { "(" } else { ", " })
+        first = false
+        q.push_str(a.name)
+        q.push_str(": ")
+        push_literal(mut q, s, args, at, .Some(a.ty))
+    }
+    if !first { q.push(')') }
+}
+
+/// Writes a JSON value in GraphQL syntax. Its text is valid JSON, and JSON strings are GraphQL strings.
+fn push_literal(mut q: Vec<u8>, s: schema.Schema, d: tape.Doc, at: u32, ty: Option<schema.Ty>) {
+    match d.kind(at) {
+        .Arr => {
+            q.push('[')
+            let inner: Option<schema.Ty> = if ty is .Some(t) { if t.wrap.is_list() { .Some(schema.Ty { base: t.base, wrap: t.wrap.item() }) } else { .Some(t) } } else { .None }
+            let i = at + 1
+            while i < d.nodes[at.to_u64()].next { if i > at + 1 { q.push_str(", ") }; push_literal(mut q, s, d, i, inner); i = d.nodes[i.to_u64()].next }
+            q.push(']')
+        }
+        .Obj => {
+            q.push('{')
+            let i = at + 1
+            while i < d.nodes[at.to_u64()].next {
+                let key = d.text(i) ?? ""
+                if i > at + 1 { q.push_str(", ") }
+                // A name that GraphQL does not allow cannot be written without quotes.
+                q.push_str(if plain_name(key) { key } else { "_" })
+                q.push_str(": ")
+                let inner: Option<schema.Ty> = .None
+                if ty is .Some(t) { let input = s.types[t.base.to_u64()]; if input.inputs.find_index({ f => f.name == key }) is .Some(k) { inner = .Some(input.inputs[k].ty) } }
+                push_literal(mut q, s, d, i + 1, inner)
+                i = d.nodes[(i + 1).to_u64()].next
+            }
+            q.push('}')
+        }
+        .Str => {
+            if ty is .Some(t) { if s.types[t.base.to_u64()].kind is .Enum { let name = d.text(at) ?? ""; if plain_name(name) { q.push_str(name); return } } }
+            q.push_bytes(d.json(at))
+        }
+        _ => q.push_bytes(d.json(at)),
+    }
+}
+
+priv fn plain_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (i > 0 && b >= '0' && b <= '9')) { return false } }
+    true
+}
+
+/// The directives of a query that go to other servers, with the values of this request.
+fn mark_text(list: Vec<gql.Directive>, vars: tape.Doc) -> str {
+    let out: Vec<u8> = []
+    for d in list {
+        out.push_str(" @")
+        out.push_str(d.name)
+        for i in 0..d.args.len() {
+            out.push_str(if i == 0 { "(" } else { ", " })
+            out.push_str(d.args[i].name)
+            out.push_str(": ")
+            push_mark_value(mut out, d.args[i].value, vars)
+        }
+        if !d.args.is_empty() { out.push(')') }
+    }
+    std.Vec.into_str_lossy(move out)
+}
+
+priv fn push_mark_value(mut out: Vec<u8>, v: gql.Value, vars: tape.Doc) {
+    match v {
+        .Var(name) => if vars.get(0, name) is .Some(at) { push_literal_untyped(mut out, vars, at) } else { out.push_str("null") },
+        .List(items) => { out.push('['); for i in 0..items.len() { if i > 0 { out.push_str(", ") }; push_mark_value(mut out, items[i], vars) }; out.push(']') }
+        .Object(fields) => { out.push('{'); for i in 0..fields.len() { if i > 0 { out.push_str(", ") }; out.push_str(fields[i].name); out.push_str(": "); push_mark_value(mut out, fields[i].value, vars) }; out.push('}') }
+        _ => { let b = std.bytes.Bytes.new(); schema.push_value(mut b, v); out.push_bytes(b.view_of()) }
+    }
+}
+
+priv fn push_literal_untyped(mut out: Vec<u8>, d: tape.Doc, at: u32) {
+    match d.kind(at) {
+        .Arr => { out.push('['); let i = at + 1; while i < d.nodes[at.to_u64()].next { if i > at + 1 { out.push_str(", ") }; push_literal_untyped(mut out, d, i); i = d.nodes[i.to_u64()].next }; out.push(']') }
+        .Obj => {
+            out.push('{')
+            let i = at + 1
+            while i < d.nodes[at.to_u64()].next { let key = d.text(i) ?? ""; if i > at + 1 { out.push_str(", ") }; out.push_str(if plain_name(key) { key } else { "_" }); out.push_str(": "); push_literal_untyped(mut out, d, i + 1); i = d.nodes[(i + 1).to_u64()].next }
+            out.push('}')
+        }
+        _ => out.push_bytes(d.json(at)),
+    }
+}

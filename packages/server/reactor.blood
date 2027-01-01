@@ -42,10 +42,18 @@ struct Client {
     /// The socket may hold more than was read.
     more: bool = false,
     deadline: u64 = 0,
+    /// Header lines for the next answer.
+    lines: str = "",
 }
 
 @derive(Copy)
-struct Guest { client: u32, gen: u32, trace: Trace }
+struct Guest {
+    client: u32, gen: u32, trace: Trace,
+    /// The list of queries that this one came in, and its place there.
+    bundle: u32 = NONE, part: u32 = 0,
+    /// The request came to an endpoint of `@rest`.
+    rest: bool = false,
+}
 
 /// An execution, and the clients that wait for it.
 struct Job {
@@ -61,6 +69,7 @@ struct Job {
     /// Other loops may wait for the result.
     owner: bool = false,
     deadline: u64 = 0,
+    notes: Notes = Notes {},
 }
 
 @derive(Copy)
@@ -75,23 +84,28 @@ struct Fetch {
     get: bool = true,
     waiters: Vec<Waiter> = [],
     key: Option<str> = .None,
+    /// The name for `httpCache`.
+    keep: Option<str> = .None,
     /// Other loops may wait for the reply.
     owner: bool = false,
-    /// Addresses tried without success.
+    /// Addresses tried without success, and the one that came first. Others may find a better first
+    /// one meanwhile, and then this request would try one twice and leave one out.
     tries: u64 = 0,
+    first: u64 = 0,
     retried: bool = false,
     conn: u32 = NONE,
     http: u32 = 0,
     trace: Trace = Trace {},
     /// The call in another loop that gave the reply.
     origin: Origin = Origin {},
-    /// For an export, the number of spans in it.
-    spans: u64 = 0,
+    /// For an export, what it is and how many records it has.
+    signal: Signal = .None,
+    records: u64 = 0,
     deadline: u64 = 0,
 }
 
 @derive(Copy, Eq)
-enum UpState { Free, Connecting, Busy, Idle }
+enum UpState { Free, Connecting, Opening, Busy, Idle }
 
 struct Up {
     raw: i32 = -1,
@@ -110,12 +124,21 @@ struct Up {
     decoded: u64 = 0,
     reused: bool = false,
     deadline: u64 = 0,
+    /// TLS or HTTP/2, see wire.blood. Then `out` is what is being sent instead of the request
+    /// itself, and `wire` is what came in and is not decrypted yet.
+    wrapped: bool = false,
+    phase: Phase = .Open,
+    tls: Option<u64> = .None,
+    h2: Option<http.H2Conn> = .None,
+    stream: u32 = 0,
+    out: std.bytes.Bytes,
+    wire: Vec<u8> = [],
 }
 
 struct Host { addrs: Vec<std.sys.SocketAddr> = [], good: u64 = 0, open: u64 = 0, idle: Vec<u32> = [], queue: std.VecDeque<u32> }
 
-enum Outcome { Reply { status: u16, body: Vec<u8> }, Failed { why: str } }
-struct Finished { waiters: Vec<Waiter>, outcome: Outcome }
+enum Outcome { Reply { status: u16, body: Vec<u8>, extra: Extra }, Failed { why: str } }
+struct Finished { waiters: Vec<Waiter>, outcome: Outcome, http: u32 }
 
 const NONE: u32 = 0xffff_ffff
 const WAKE: u64 = 0xffff_ffff_ffff_ffff
@@ -137,6 +160,10 @@ struct Reactor {
     ups: Vec<Up> = [],
     free_ups: Vec<u32> = [],
     hosts: Vec<Host> = [],
+    /// The secure connections of `ups`, and the certificates that they may rest on.
+    secure: std.SlotMap<tls.Conn>,
+    roots: Option<std.sync.Shared<tls.TrustStore>>,
+    raw_in: std.bytes.Bytes,
     /// Work that is done in a loop instead of by recursion.
     finished: std.VecDeque<Finished>,
     again: Vec<u32> = [],
@@ -144,6 +171,13 @@ struct Reactor {
     told: Vec<Told> = [],
     /// Request headers that the configuration can refer to or forwards.
     wanted: Vec<str> = [],
+    checker: login.Checker,
+    bundles: Vec<Bundle> = [],
+    free_bundles: Vec<u32> = [],
+    kept: Map<str, Kept>,
+    kept_bytes: u64 = 0,
+    /// Whether the headers of replies matter.
+    curious: bool = false,
     now: u64 = 0,
     closed: u64 = 0,
     date: http.DateCache = http.DateCache.new(),
@@ -154,7 +188,22 @@ struct Reactor {
     spans: std.bytes.Bytes,
     span_count: u64 = 0,
     export_at: u64 = 0,
-    exporting: bool = false,
+    logs: std.bytes.Bytes,
+    log_count: u64 = 0,
+    logs_at: u64 = 0,
+    metrics_at: u64 = 0,
+    /// When counting began, as wall time.
+    since: i64 = 0,
+    /// Exports on their way.
+    sending: Vec<Signal> = [],
+    /// Requests are counted and timed.
+    measure: bool = false,
+    tally: Tally,
+    /// Where Prometheus fetches the metrics, and who waits for them. They need the shared table.
+    scrape: str = "",
+    scraping: Vec<Guest> = [],
+    /// Headers for the span of a request that is being worked on.
+    watched: Map<u64, Vec<(str, str)>>,
     sent: u64 = 0,
     lost: u64 = 0,
     trouble: str = "",
@@ -166,9 +215,9 @@ struct Reactor {
 
 fn both() -> std.sys.Interest { std.sys.Interest.of(.Readable).with(.Writable).with(.Edge) }
 
-fn Reactor.tick(mut r: Reactor) needs { std.sys.Clock } { r.now = std.sys.Clock.now() / 1_000_000 }
+fn Reactor.tick(mut r: Reactor) needs { std.sys.Clock } { r.now = std.sys.Clock.now() / 1_000_000; r.engine.docs.now = r.now }
 
-fn Reactor.event(mut r: Reactor, s: schema.Schema, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.event(mut r: Reactor, s: schema.Schema, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let raw = e.token.raw
     let i = (raw & 0xffff_ffff).to_u32()
     let gen = ((raw >> 32) & 0x7fff_ffff).to_u32()
@@ -196,7 +245,7 @@ fn Reactor.event(mut r: Reactor, s: schema.Schema, e: std.sys.PollEvent) needs {
 }
 
 /// Delivers replies and continues clients until nothing is left to do.
-fn Reactor.settle(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.settle(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     while true {
         if r.finished.pop_front() is .Some(f) { r.deliver(s, move f); continue }
         if r.again.is_empty() { return }
@@ -205,19 +254,30 @@ fn Reactor.settle(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys
     }
 }
 
-fn Reactor.deliver(mut r: Reactor, s: schema.Schema, move f: Finished) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Finished { waiters, outcome } = move f
+fn Reactor.deliver(mut r: Reactor, s: schema.Schema, move f: Finished) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Finished { waiters, outcome, http: source } = move f
     let doc: Option<u32> = .None
     let status: u16 = 0
     let why = ""
+    let extensions: Option<Vec<u8>> = .None
+    let extra = Extra {}
     match move outcome {
         .Failed(w) => why = w,
-        .Reply { status: code, body } => {
+        .Reply { status: code, body, extra: said } => {
             status = code
+            extra = said
+            let call: Option<u32> = if s.https[source.to_u64()].speaks is .Grpc(g) { .Some(g) } else { .None }
+            if call is .Some(g) { if status == 200 {
+                match rpc_reply(s, s.grpcs[g.to_u64()], body, extra.rpc) {
+                    .Good(json) => body = json,
+                    .Bad(text) => why = text,
+                    .Refused { why: text, extensions: more } => { why = text; extensions = .Some(more) }
+                }
+            } }
             if body.is_empty() { body = std.bytes.of_str("null") }
-            let parsed: Option<tape.Doc> = try { .Some(tape.Doc.parse(move body)?) } catch { _ => .None }
+            let parsed: Option<tape.Doc> = if why != "" { .None } else { try { .Some(tape.Doc.parse(move body)?) } catch { _ => .None } }
             if move parsed is .Some(d) { doc = .Some(r.engine.docs.add(move d)) }
-            else if code < 300 { why = "The upstream reply is not valid JSON." }
+            else if code < 300 && why == "" { why = "The upstream reply is not valid JSON." }
         }
     }
     if status >= 300 && status < 400 { why = "The upstream answered with a redirect ($status), which is not followed." }
@@ -225,10 +285,12 @@ fn Reactor.deliver(mut r: Reactor, s: schema.Schema, move f: Finished) needs { s
         let j = w.job.to_u64()
         if r.jobs[j].gen != w.gen || !r.jobs[j].live { continue }
         let reply: engine.Reply = .Failed { why: why.clone() }
+        if extensions is .Some(more) { reply = .Refused { why: why.clone(), extensions: more.clone() } }
         if why == "" {
             if doc is .Some(d) { r.engine.docs.hold(d) }
             reply = if status >= 400 { .Status { code: status, doc } } else { .Ok { doc: doc ?? 0 } }
         }
+        if r.curious { r.jobs[j].notes.add(extra) }
         r.engine.reply(s, mut r.jobs[j].run, w.call, move reply)
         r.proceed(s, w.job)
     }
@@ -236,28 +298,31 @@ fn Reactor.deliver(mut r: Reactor, s: schema.Schema, move f: Finished) needs { s
 }
 
 /// Sends what an execution asks for, or its answer if it is done.
-fn Reactor.proceed(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.proceed(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let at = j.to_u64()
     if r.jobs[at].run.done() { r.complete(s, j); return }
     let calls = std.mem.replace(mut r.jobs[at].run.outbox, [])
     for c in move calls { r.fetch(s, j, move c) }
 }
 
-fn Reactor.complete(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.complete(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let out = std.mem.replace(mut r.scratch, std.bytes.Bytes.new())
     out.clear()
     let errors = r.engine.write(s, r.jobs[j.to_u64()].run, mut out)
-    r.hand_out(s, j, out, errors, Origin {})
+    let notes = std.mem.replace(mut r.jobs[j.to_u64()].notes, Notes {})
+    if r.jobs[j.to_u64()].run.recalled { notes.silent = true }
+    let lines = if r.curious { notes.text(s.server.cache_control) } else { "" }
+    r.hand_out(s, j, out, lines, errors, Origin {})
     if out.cap() > 4_194_304 { out = std.bytes.Bytes.new() }
     r.scratch = out
 }
 
 /// Ends an execution with an answer, which may come from another loop.
-fn Reactor.hand_out(mut r: Reactor, s: schema.Schema, j: u32, out: std.bytes.Bytes, errors: u64, origin: Origin) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.hand_out(mut r: Reactor, s: schema.Schema, j: u32, out: std.bytes.Bytes, lines: str, errors: u64, origin: Origin) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let at = j.to_u64()
     let run = std.mem.replace(mut r.jobs[at].run, engine.Run.none())
     let trace = r.jobs[at].trace
-    if r.export {
+    if r.measure {
         let label = r.engine.label(run)
         for i in 0..r.jobs[at].clients.len() {
             let from = if i > 0 && origin.trace is .None { Origin { trace: .Some(trace) } } else { origin }
@@ -270,17 +335,14 @@ fn Reactor.hand_out(mut r: Reactor, s: schema.Schema, j: u32, out: std.bytes.Byt
     let clients = std.mem.replace(mut r.jobs[at].clients, [])
     if std.mem.replace(mut r.jobs[at].key, .None) is .Some(k) {
         let _ = r.sharing.remove(k)
-        if std.mem.replace(mut r.jobs[at].owner, false) { r.told.push(Told { key: "q$k", result: Result { status: 200, body: out.view_of().to_vec(), why: "", trace, errors } }) }
+        if std.mem.replace(mut r.jobs[at].owner, false) { r.told.push(Told { key: "q$k", result: Result { status: 200, body: out.view_of().to_vec(), extra: Extra { lines: lines.clone() }, why: "", trace, errors } }) }
     }
     r.free_jobs.push(j)
-    for c in clients {
-        let k = c.client.to_u64()
-        if r.clients[k].gen == c.gen && r.clients[k].state is .Waiting { r.respond(s, c.client, 200, "application/json", out) }
-    }
+    for c in clients { r.answer(s, c, 200, out, lines) }
 }
 
 /// Ends what has taken too long.
-fn Reactor.sweep(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.sweep(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for i in 0..r.jobs.len() {
         if !r.jobs[i].live || r.jobs[i].deadline > r.now { continue }
         r.jobs[i].run.kill("The request took too long.")
@@ -291,7 +353,7 @@ fn Reactor.sweep(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys.
     }
     for i in 0..r.ups.len() {
         if r.ups[i].deadline > r.now { continue }
-        match r.ups[i].state { .Idle => r.drop_up(i.to_u32()), .Connecting => r.refused(s, i.to_u32()), _ => () }
+        match r.ups[i].state { .Idle => r.drop_up(i.to_u32()), .Connecting => r.refused(s, i.to_u32()), .Opening => r.hopeless(s, i.to_u32(), "The upstream did not answer in time."), _ => () }
     }
     for i in 0..r.clients.len() {
         if r.clients[i].deadline > r.now { continue }

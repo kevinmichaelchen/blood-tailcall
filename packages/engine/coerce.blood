@@ -91,7 +91,7 @@ priv fn push_given(s: schema.Schema, mut out: std.bytes.Bytes, d: tape.Doc, at: 
             out.push_byte('}')
             return
         }
-        .Object => false,
+        .Object | .Interface | .Union => false,
         .Scalar => match t.scalar {
             .Int => (kind is .Int) && fits_i32(std.text.from_utf8_lossy(d.raw(at))),
             .Float => kind is .Int || kind is .Float,
@@ -102,6 +102,7 @@ priv fn push_given(s: schema.Schema, mut out: std.bytes.Bytes, d: tape.Doc, at: 
                 kind is .Str
             }
             .Any => true,
+            _ => if d.nodes[at.to_u64()].escaped { scalar_good(t.scalar, kind, tape.unescape(d.raw(at))) } else { scalar_good(t.scalar, kind, d.raw(at)) },
         },
     }
     if !good { fail fail_var(name, "expected type \"${t.name}\".", pos) }

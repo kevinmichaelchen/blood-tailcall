@@ -4,5 +4,11 @@ Package {
     deps: [
         Dep { name: "schema" }
         Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "rpc" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        // Secure connections come from AWS-LC, the cryptography library of AWS, which is in C.
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

@@ -1,0 +1,71 @@
+/// Linked files that are not on this machine: over HTTP, and from the reflection service of a gRPC
+/// server. Only used while the server starts.
+namespace cli
+
+struct Lost { why: str }
+
+priv const MAX_LINKED: u64 = 33_554_432
+
+fn download(url: str, headers: Vec<schema.Pair>) -> str needs { http.Client } fails { Lost } {
+    let given: Vec<(str, str)> = []
+    for h in headers { given.push((h.key.clone(), h.value.clone())) }
+    let r = http.Client.get(url, http.RequestOptions { headers: given, max_response_bytes: .Some(MAX_LINKED) }) catch {
+        http.ClientError.Response { status, .. } => fail Lost { why: "the server answered with status $status" }
+        _ => fail Lost { why: "the server could not be reached" }
+    }
+    if r.status != 200 { fail Lost { why: "the server answered with status ${r.status}" } }
+    std.text.from_utf8_lossy(r.body)
+}
+
+priv const REFLECTION: str = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"
+
+/// The descriptors of every service of a server, with what they import.
+fn reflect(url: str, headers: Vec<schema.Pair>) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { Lost } {
+    try {
+        let config = if url.starts_with("https://") {
+            grpc.ChannelConfig.tls_url(http.parse_url(url)?, tls.TrustStore.system()?)?
+        } else { grpc.ChannelConfig.cleartext_url(http.parse_url(url)?)? }
+        let ch = grpc.Channel.open(move config.with_private_ips().with_connect_timeout_ms(10_000).with_default_timeout_ms(30_000))?
+        let out = try { ask_all(mut ch, headers)? }
+        grpc.Channel.close(move ch)
+        out?
+    } catch {
+        Lost { why } => fail Lost { why }
+        grpc.Status { message, .. } => fail Lost { why: message }
+        _ => fail Lost { why: "no connection could be made" }
+    }
+}
+
+priv fn ask_all(mut ch: grpc.Channel, headers: Vec<schema.Pair>) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Lost } {
+    let out: Vec<Vec<u8>> = []
+    try {
+    let known = rpc.load([])?
+    for name in rpc.reflect_services(ask(mut ch, headers, rpc.reflect_list())?)? {
+        if name.starts_with("grpc.reflection.") { continue }
+        for d in rpc.reflect_reply(ask(mut ch, headers, rpc.reflect_symbol(name))?)? { known.add_descriptors(d)?; out.push(d.clone()) }
+    }
+    for _ in 0..1000 {
+        let missing = known.missing()
+        if missing.is_empty() { return out }
+        for name in missing { for d in rpc.reflect_reply(ask(mut ch, headers, rpc.reflect_file(name))?)? { known.add_descriptors(d)?; out.push(d.clone()) } }
+    }
+    } catch {
+        rpc.Bad { msg } => fail Lost { why: msg }
+        grpc.Status { message, .. } => fail Lost { why: message }
+    }
+    fail Lost { why: "the files import each other without end" }
+}
+
+priv fn ask(mut ch: grpc.Channel, headers: Vec<schema.Pair>, question: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let more = grpc.Metadata.new()
+    for h in headers { more.append(std.text.ascii_lower_str(h.key), h.value)? }
+    let (tx, rx) = ch.bidi_stream(REFLECTION, grpc.CallOptions.default().with_timeout_ms(30_000).with_metadata(more))?
+    let got = try { ch.send_last(tx, question)?; ch.recv(rx)? }
+    ch.release(rx)
+    match got { .Ok(reply) => reply ?? [], .Err(e) => fail e }
+}
+
+/// The certificates to trust, from the file that SSL_CERT_FILE names instead of from the system.
+layer Roots(pem: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { .Pem { bytes: std.bytes.Bytes.from_vec(pem.clone()) } }
+}

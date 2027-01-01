@@ -1,5 +1,5 @@
 Package {
     name: "engine", version: "0.1.0", src: ".", caps: []
     test_caps: [.Env, .Fs, .Stdio, .Net, .Process, .Clock, .Random]
-    deps: [Dep { name: "gql" }, Dep { name: "tape" }, Dep { name: "schema" }]
+    deps: [Dep { name: "gql" }, Dep { name: "tape" }, Dep { name: "schema" }, Dep { name: "rpc" }, Dep { name: "script" }]
 }

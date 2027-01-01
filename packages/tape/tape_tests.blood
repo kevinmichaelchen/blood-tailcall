@@ -59,3 +59,10 @@ test "damaged input never traps" {
         } catch { _ => () }
     }
 }
+
+test "names of different bytes differ" {
+    let seen: Map<str, u64> = Map.new()
+    for a in 0u64..256 { for b in [0u8, 0x41, 0x80, 0x81, 0xC2, 0xFF] { seen.insert(name_of([a.to_u8(), b]), a) } }
+    assert seen.len() == 256 * 6
+    assert name_of([0x61, 0x62]) == "ab"
+}

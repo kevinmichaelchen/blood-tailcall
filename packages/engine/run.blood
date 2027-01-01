@@ -10,6 +10,9 @@ pub struct Outgoing {
     /// Complete header lines.
     pub headers: Vec<u8>,
     pub body: Option<Vec<u8>>,
+    /// Set if a script changed them.
+    pub method: Option<str> = .None,
+    pub host: Option<u32> = .None,
 }
 
 pub enum Reply {
@@ -18,10 +21,18 @@ pub enum Reply {
     /// An answer with an error status. The body, if it was JSON, is released by the run.
     Status { code: u16, doc: Option<u32> },
     Failed { why: str },
+    /// An error with details for the client, as a JSON object.
+    Refused { why: str, extensions: Vec<u8> },
 }
 
 @derive(Copy)
-struct Consumer { step: u32, at: Ref, key: u32 }
+struct Consumer {
+    step: u32, at: Ref, key: u32,
+    /// The pipe that goes on with the reply, or `NONE`.
+    frame: u32,
+}
+
+const NONE: u32 = 0xffff_ffff
 
 struct Call {
     step: u32,
@@ -31,20 +42,31 @@ struct Call {
     keys: Vec<str>,
     /// Set once the reply is in.
     result: Option<Link> = .None,
+    /// The name under which `@cache` keeps the reply.
+    keep: Option<str> = .None,
 }
 
 /// A batch that is still being collected.
 struct Group {
     step: u32,
     http: u32,
+    /// What its requests have in common.
+    name: str,
     before: Vec<u8>,
     after: Vec<u8>,
     headers: Vec<u8>,
+    /// Each key brings a whole body, and they are sent as a list.
+    bodies: bool,
+    /// Made by a pipe, so that other values of the same step may still be on their way to it.
+    piped: bool,
     keys: Vec<str> = [],
     pairs: Vec<Vec<u8>> = [],
     key_at: Map<str, u32>,
     consumers: Vec<Consumer> = [],
 }
+
+/// Errors of another server for the value at `slot`. Parts are messages and extensions.
+struct Remark { slot: u64, list: Vec<Failure> }
 
 pub struct Failure { pub msg: str, pub extensions: Option<Vec<u8>> }
 
@@ -55,6 +77,18 @@ pub struct Run {
     headers: Vec<Pair>,
     empty: tape.Doc,
     links: Links = Links {},
+    frames: Vec<Frame> = [],
+    joins: Vec<Join> = [],
+    /// Replies that were kept from an earlier request.
+    instant: Vec<(u32, Reply)> = [],
+    /// Errors that other GraphQL servers reported next to a value.
+    remarks: Vec<Remark> = [],
+    /// Why a guard refuses, by its number.
+    denied: Vec<Option<str>> = [],
+    /// Something came from `@cache`.
+    pub recalled: bool = false,
+    /// Directives of the query for other GraphQL servers, as text.
+    marks: Vec<(u32, str)> = [],
     failures: Vec<Failure> = [],
     calls: Vec<Call> = [],
     /// Unfinished calls by step.
@@ -75,7 +109,8 @@ pub struct Run {
 /// The documents that exist before any request.
 pub const EMPTY_DOC: u32 = 0
 pub const META_DOC: u32 = 1
-pub const FIRST_EXPR: u32 = 2
+pub const NULL_DOC: u32 = 2
+pub const FIRST_EXPR: u32 = 3
 
 priv const HERE: Ref = Ref { doc: EMPTY_DOC, node: 0 }
 
@@ -95,6 +130,8 @@ pub fn Run.kill(mut r: Run, why: str) {
 
 pub fn Run.release(mut r: Run, mut docs: Docs) {
     for d in r.held { docs.release(d) }
+    for (_, reply) in r.instant { if reply is .Ok(d) { docs.release(d) } }
+    r.instant.clear()
     r.held.clear()
 }
 
@@ -114,7 +151,12 @@ fn Run.fault(mut r: Run, msg: str) -> Link {
 /// Starts or continues. Queries expand all at once, mutations one root field after the other.
 pub fn Run.advance(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits) {
     while r.dead is .None {
-        if r.flush(s, plan, limits) { continue }
+        if !r.instant.is_empty() {
+            let (id, reply) = r.instant.pop() catch { _ => continue }
+            r.accept(mut docs, s, plan, limits, id, move reply)
+            continue
+        }
+        if r.flush(mut docs, s, plan, limits) { continue }
         if r.next_root == std.u32.MAX || r.waiting > 0 || !r.groups.is_empty() { return }
         let root = plan.steps[0]
         if plan.kind is .Mutation {
@@ -133,7 +175,17 @@ pub fn Run.advance(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, lim
 }
 
 fn Run.object(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, step: u32, at: Ref) {
-    for k in plan.steps[step.to_u64()].first..plan.steps[step.to_u64()].last {
+    let (first, last) = (plan.steps[step.to_u64()].first, plan.steps[step.to_u64()].last)
+    if !plan.steps[step.to_u64()].variants.is_empty() {
+        let .One { first: a, last: b, at: inner } = typed(s, plan.steps[step.to_u64()], docs.doc(at.doc), at) else { return }
+        r.members(mut docs, s, plan, limits, a, b, inner)
+        return
+    }
+    r.members(mut docs, s, plan, limits, first, last, at)
+}
+
+fn Run.members(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, first: u32, last: u32, at: Ref) {
+    for k in first..last {
         if plan.steps[k.to_u64()].wants { r.field(mut docs, s, plan, limits, k, at) }
         if r.dead is .Some(_) { return }
     }
@@ -144,9 +196,10 @@ fn Run.field(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: L
     let wrap = plan.steps[k.to_u64()].ty.wrap
     r.work -= 1
     if r.work < 0 { r.kill("The request is too expensive."); return }
+    if plan.steps[k.to_u64()].guard is .Some(g) { if r.denied[g.to_u64()] is .Some(_) { return } }
     match source {
         .Parent => {
-            let found = docs.doc(at.doc).find(at.node, plan.steps[k.to_u64()].name, mut r.work)
+            let found = member(docs.doc(at.doc), at.node, plan.steps[k.to_u64()], mut r.work)
             if found is .Some(node) { r.value(mut docs, s, plan, limits, k, Ref { doc: at.doc, node }, wrap) }
             else if groups(s, plan.steps[k.to_u64()]) { r.value(mut docs, s, plan, limits, k, HERE, wrap) }
         }
@@ -169,18 +222,54 @@ fn Run.field(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: L
             let t = s.exprs[i.to_u64()]
             if t.is_const() { r.value(mut docs, s, plan, limits, k, Ref { doc: FIRST_EXPR + i, node: 0 }, wrap); return }
             if r.links.find(slot_of(k, at)) is .Some(_) { return }
-            let text: Vec<u8> = []
-            let _ = push_template(mut text, t, Scope { args: args_of(plan, r.args, r.empty, k), parent: docs.doc(at.doc), node: at.node, headers: r.headers }, .None)
-            r.work -= text.len().to_i64()
-            let doc = tape.Doc.parse(move text) catch { _ => { let l = r.fault("The expression did not give valid JSON."); r.links.set(slot_of(k, at), l); return } }
-            if r.held.len() >= 200_000 { r.kill("The request is too expensive."); return }
-            let id = docs.add(move doc)
-            r.held.push(id)
-            r.links.set(slot_of(k, at), .One { at: Ref { doc: id, node: 0 } })
-            r.value(mut docs, s, plan, limits, k, Ref { doc: id, node: 0 }, wrap)
+            let .Some(to) = r.evaluate(mut docs, s, plan, k, i, at, .None) else {
+                if r.dead is .None { let l = r.fault("The expression did not give valid JSON."); r.links.set(slot_of(k, at), l) }
+                return
+            }
+            r.links.set(slot_of(k, at), .One { at: to })
+            r.value(mut docs, s, plan, limits, k, to, wrap)
         }
-        .Http(i) => r.request(mut docs, s, plan, limits, k, i, at),
+        .Http(i) => if r.links.find(slot_of(k, at)) is .None { r.request(mut docs, s, plan, limits, k, i, at, NONE) },
+        .Pipe(p) => {
+            if r.links.find(slot_of(k, at)) is .Some(_) { return }
+            r.links.set(slot_of(k, at), .Wait)
+            r.start_pipe(mut docs, s, plan, limits, Frame { step: k, at, pipe: p, pc: 0, args: .None, cur: at, join: NONE, part: 0, entity: NONE })
+        }
+        .Entities => r.entities(mut docs, s, plan, limits, k, at),
     }
+}
+
+/// Finds the value that a field reads from its parent.
+fn member(d: tape.Doc, node: u32, st: Step, mut work: i64) -> Option<u32> {
+    if st.path.is_empty() { return d.find(node, st.name, mut work) }
+    d.path(node, st.path)
+}
+
+/// Keeps a document for as long as the request lasts.
+fn Run.hold(mut r: Run, mut docs: Docs, move doc: tape.Doc) -> Option<Ref> {
+    if r.held.len() >= 200_000 { r.kill("The request is too expensive."); return .None }
+    let id = docs.add(move doc)
+    r.held.push(id)
+    // A slot has 18 bits for the document.
+    if id >= 262_144 { r.kill("The server is too busy."); return .None }
+    .Some(Ref { doc: id, node: 0 })
+}
+
+/// The value of expression `i` for a field of the object at `at`. `args` replaces the field's own.
+fn Run.evaluate(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, k: u32, i: u32, at: Ref, args: Option<Ref>) -> Option<Ref> {
+    let text: Vec<u8> = []
+    let t = s.exprs[i.to_u64()]
+    if t.is_const() { return .Some(Ref { doc: FIRST_EXPR + i, node: 0 }) }
+    let _ = push_template(mut text, t, scope_of(r, docs, s, plan, k, at, args), .None)
+    r.work -= text.len().to_i64()
+    if r.work < 0 { r.kill("The request is too expensive."); return .None }
+    let doc = tape.Doc.parse(move text) catch { _ => return .None }
+    r.hold(mut docs, move doc)
+}
+
+fn scope_of(r: Run, docs: Docs, s: schema.Schema, plan: Plan, k: u32, at: Ref, args: Option<Ref>) -> Scope from { r, docs, s, plan } {
+    let (d, node): (view tape.Doc, u32) = if args is .Some(a) { (docs.doc(a.doc), a.node) } else { (args_of(plan, r.args, r.empty, k), 0) }
+    Scope { args: d, args_at: node, parent: docs.doc(at.doc), node: at.node, headers: r.headers, s }
 }
 
 /// An object that is missing upstream still has its fields, if none of them was to come from there.
@@ -203,27 +292,35 @@ fn Run.value(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: L
     } else if kind is .Obj { r.object(mut docs, s, plan, limits, k, at) }
 }
 
-fn Run.request(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, k: u32, http: u32, at: Ref) {
+fn Run.request(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, k: u32, http: u32, at: Ref, frame: u32) {
     let slot = slot_of(k, at)
-    // Two parents can share one value, when a batch gave both the same item.
-    if r.links.find(slot) is .Some(_) { return }
     let h = s.https[http.to_u64()]
-    let made = render(h, Scope { args: args_of(plan, r.args, r.empty, k), parent: docs.doc(at.doc), node: at.node, headers: r.headers }, s.upstream.allowed_headers)
+    let me = Consumer { step: k, at, key: 0, frame }
+    let args: Option<Ref> = if frame == NONE { .None } else { r.frames[frame.to_u64()].args }
+    let what: Option<Vec<u8>> = .None
+    if h.speaks is .Graphql(g) {
+        let text: Vec<u8> = []
+        push_query(mut text, s, s.graphqls[g.to_u64()], plan, r.args, r.empty, r.marks, k, scope_of(r, docs, s, plan, k, at, args))
+        what = .Some(text)
+    }
+    let made = render(h, scope_of(r, docs, s, plan, k, at, args), s.upstream.allowed_headers, move what)
     match move made {
-        .Nothing => r.links.set(slot, .Null),
-        .Refused(why) => { let l = r.fault(why); r.links.set(slot, l) }
+        .Nothing => r.settle(mut docs, s, plan, limits, me, .Null),
+        .Refused(why) => { let l = r.fault(why); r.settle(mut docs, s, plan, limits, me, l) }
         .Ready { target, headers, body } => {
             r.work -= target.len().to_i64()
             let shared: Option<str> = .None
-            if h.method == "GET" && body is .None {
+            // What only reads is asked once for a request.
+            let reads = if h.speaks is .Graphql(g) { !s.graphqls[g.to_u64()].mutation } else { h.method == "GET" && body is .None }
+            if reads {
                 let id: Vec<u8> = []
                 id.push_u32_le(h.host)
                 id.append_copy(headers)
                 id.push(0)
                 id.append_copy(target)
-                let name = std.Vec.into_str_lossy(move id)
+                if body is .Some(b) { id.push(0); id.append_copy(b) }
+                let name = tape.name_of(move id)
                 if r.call_at.lookup(name) is .Some(c) {
-                    let me = Consumer { step: k, at, key: 0 }
                     if r.calls[c.to_u64()].result is .Some(l) { r.settle(mut docs, s, plan, limits, me, l) }
                     else {
                         r.links.set(slot, .Wait)
@@ -234,24 +331,26 @@ fn Run.request(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits:
                 shared = .Some(name)
             }
             r.links.set(slot, .Wait)
-            let id = r.send(k, http, move target, move headers, move body, [Consumer { step: k, at, key: 0 }], [], limits)
+            let id = r.send(k, http, move target, move headers, move body, [me], [], mut docs, s, limits)
             if shared is .Some(name) { r.call_at.insert(name.clone(), id) }
         }
-        .Keyed { before, after, pair, key, headers } => {
+        .Keyed { before, after, pair, key, headers, bodies } => {
             let id: Vec<u8> = []
-            id.push_u32_le(k)
+            // The same root field under several names goes into one request.
+            let lead = if plan.steps[k.to_u64()].parent == 0 { http | 0x8000_0000 } else { k }
+            id.push_u32_le(lead)
             id.append_copy(before)
             id.push(0)
             id.append_copy(after)
             id.push(0)
             id.append_copy(headers)
-            let name = std.Vec.into_str_lossy(move id)
+            let name = tape.name_of(move id)
             let g: u64 = 0
             if r.group_at.lookup(name) is .Some(i) { g = i.to_u64() } else {
                 if r.groups.len() > limits.calls { r.kill("The query needs too many upstream requests."); return }
                 g = r.groups.len()
-                r.group_at.insert(name, g.to_u32())
-                r.groups.push(Group { step: k, http, before, after, headers, key_at: Map.new() })
+                r.group_at.insert(name.clone(), g.to_u32())
+                r.groups.push(Group { step: k, name, http, before, after, headers, bodies, piped: frame != NONE, key_at: Map.new() })
             }
             let n = r.groups[g].keys.len().to_u32()
             if r.groups[g].key_at.lookup(key) is .Some(i) { n = i } else {
@@ -259,30 +358,58 @@ fn Run.request(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits:
                 r.groups[g].keys.push(key)
                 r.groups[g].pairs.push(pair)
             }
-            r.groups[g].consumers.push(Consumer { step: k, at, key: n })
+            r.groups[g].consumers.push(Consumer { step: k, at, key: n, frame })
             r.links.set(slot, .Wait)
         }
     }
 }
 
-fn Run.send(mut r: Run, step: u32, http: u32, move target: Vec<u8>, move headers: Vec<u8>, move body: Option<Vec<u8>>, move consumers: Vec<Consumer>, move keys: Vec<str>, limits: Limits) -> u32 {
+fn Run.send(mut r: Run, step: u32, http: u32, move target: Vec<u8>, move headers: Vec<u8>, move body: Option<Vec<u8>>, move consumers: Vec<Consumer>, move keys: Vec<str>, mut docs: Docs, s: schema.Schema, limits: Limits) -> u32 {
     let id = r.calls.len().to_u32()
     if r.calls.len() >= limits.calls { r.kill("The query needs too many upstream requests."); return 0 }
-    r.calls.push(Call { step, http, consumers, keys })
+    let keep: Option<str> = .None
+    if s.https[http.to_u64()].keep_ms > 0 {
+        let name: Vec<u8> = []
+        name.push_u32_le(http)
+        for part in [target.view_of(), headers.view_of()] { name.push_u64_le(part.len()); name.push_bytes(part) }
+        if body is .Some(b) { name.append_copy(b) }
+        keep = .Some(tape.name_of(move name))
+    }
     r.open[step.to_u64()] += 1
     r.waiting += 1
-    r.outbox.push(Outgoing { id, http, target, headers, body })
+    if keep is .Some(name) {
+        if docs.recall(name) is .Some(doc) {
+            r.calls.push(Call { step, http, consumers, keys })
+            r.instant.push((id, .Ok { doc }))
+            r.recalled = true
+            return id
+        }
+    }
+    r.calls.push(Call { step, http, consumers, keys, keep })
+    let o = Outgoing { id, http, target, headers, body }
+    if s.https[http.to_u64()].on_request is .Some(name) {
+        match r.hook(mut docs, s, name, mut o) {
+            .Send => (),
+            .Broken(why) => { r.instant.push((id, .Failed { why })); return id }
+            .Answer(json) => {
+                let doc = tape.Doc.parse(json) catch { _ => tape.Doc.new() }
+                r.instant.push((id, .Ok { doc: docs.add(move doc) }))
+                return id
+            }
+        }
+    }
+    r.outbox.push(o)
     id
 }
 
 /// Sends the batches that no earlier step can still add keys to. Gives true if it sent any.
-fn Run.flush(mut r: Run, s: schema.Schema, plan: Plan, limits: Limits) -> bool {
+fn Run.flush(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits) -> bool {
     if r.groups.is_empty() { return false }
     let collecting: Vec<bool> = Vec.filled(plan.steps.len(), false)
     for g in r.groups { collecting[g.step.to_u64()] = true }
     let ready: Vec<bool> = []
     for g in r.groups {
-        let clear = true
+        let clear = !g.piped || r.open[g.step.to_u64()] == 0
         let at = g.step
         while at != 0 && clear {
             at = plan.steps[at.to_u64()].parent
@@ -297,49 +424,59 @@ fn Run.flush(mut r: Run, s: schema.Schema, plan: Plan, limits: Limits) -> bool {
     for g in move groups {
         n += 1
         if !ready[n - 1] {
-            r.group_at.insert(group_name(g), r.groups.len().to_u32())
+            r.group_at.insert(g.name.clone(), r.groups.len().to_u32())
             r.groups.push(g)
             continue
         }
-        r.send_batches(s, move g, limits)
+        r.send_batches(mut docs, s, plan, move g, limits)
         if r.dead is .Some(_) { return true }
     }
     true
 }
 
-priv fn group_name(g: Group) -> str {
-    let id: Vec<u8> = []
-    id.push_u32_le(g.step)
-    id.append_copy(g.before)
-    id.push(0)
-    id.append_copy(g.after)
-    id.push(0)
-    id.append_copy(g.headers)
-    std.Vec.into_str_lossy(move id)
-}
-
-fn Run.send_batches(mut r: Run, s: schema.Schema, move g: Group, limits: Limits) {
+fn Run.send_batches(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, move g: Group, limits: Limits) {
     let size = std.num.max(s.upstream.batch_size, 1)
     let parts: Vec<Vec<Consumer>> = Vec.filled((g.keys.len() + size - 1) / size, [])
-    for c in g.consumers { parts[c.key.to_u64() / size].push(Consumer { step: c.step, at: c.at, key: (c.key.to_u64() % size).to_u32() }) }
-    for i in 0..parts.len() {
-        let from = i * size
+    for c in g.consumers { parts[c.key.to_u64() / size].push(Consumer { step: c.step, at: c.at, key: (c.key.to_u64() % size).to_u32(), frame: c.frame }) }
+    for n in 0..parts.len() {
+        let from = n * size
         let to = std.num.min(from + size, g.keys.len())
         let target = g.before.clone()
         let keys: Vec<str> = []
+        let body: Vec<u8> = ['[']
         for j in from..to {
-            if j > from { target.push('&') }
-            target.append_copy(g.pairs[j])
+            if j > from { if g.bodies { body.push(',') } else { target.push('&') } }
+            if g.bodies { body.append_copy(g.pairs[j]) } else { target.append_copy(g.pairs[j]) }
             keys.push(g.keys[j].clone())
         }
+        body.push(']')
+        if s.https[g.http.to_u64()].speaks is .Grpc(i) {
+            let m = s.grpcs[i.to_u64()]
+            let text: Vec<u8> = []
+            text.push_str("{\"${m.list}\":")
+            text.append_copy(body)
+            text.push('}')
+            let why = ""
+            body = grpc_body(s, m, text) catch { rpc.Bad { msg } => { why = msg; [] } }
+            if why != "" {
+                let l = r.fault(why)
+                for c in parts[n] { r.settle(mut docs, s, plan, limits, c, l) }
+                continue
+            }
+        }
         target.append_copy(g.after)
-        let _ = r.send(g.step, g.http, move target, g.headers.clone(), .None, parts[i].clone(), move keys, limits)
+        let _ = r.send(g.step, g.http, move target, g.headers.clone(), if g.bodies { .Some(body) } else { .None }, parts[n].clone(), move keys, mut docs, s, limits)
         if r.dead is .Some(_) { return }
     }
 }
 
 /// Takes the reply to call `id` and continues. The run owns the reply's document from here on.
 pub fn Run.reply(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, id: u32, move reply: Reply) {
+    r.accept(mut docs, s, plan, limits, id, move reply)
+    r.advance(mut docs, s, plan, limits)
+}
+
+priv fn Run.accept(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, id: u32, move reply: Reply) {
     let link: Link = .Null
     match move reply {
         .Ok(doc) => { r.held.push(doc); link = .One { at: Ref { doc, node: 0 } } }
@@ -354,22 +491,64 @@ pub fn Run.reply(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limit
             link = .Failed { at: r.failures.len().to_u32() - 1 }
         }
         .Failed(why) => link = r.fault(why),
+        .Refused { why, extensions } => {
+            r.failures.push(Failure { msg: why, extensions: .Some(extensions) })
+            link = .Failed { at: r.failures.len().to_u32() - 1 }
+        }
     }
     if r.dead is .Some(_) { return }
     let c = id.to_u64()
     r.waiting -= 1
     let step = r.calls[c].step.to_u64()
+    let http = r.calls[c].http
+    if link is .One(at) {
+        if r.calls[c].keep is .Some(name) { docs.keep(name, at.doc, s.https[http.to_u64()].keep_ms) }
+    }
     let consumers = std.mem.replace(mut r.calls[c].consumers, [])
     let keys = std.mem.replace(mut r.calls[c].keys, [])
+    if s.https[http.to_u64()].speaks is .Graphql(g) {
+        if link is .One(at) {
+            for x in consumers {
+                let whole: Option<u32> = if keys.is_empty() { .Some(at.node) } else if docs.doc(at.doc).kind(at.node) is .Arr { docs.doc(at.doc).at(at.node, x.key.to_u64()) } else { .None }
+                let one = r.unwrap(docs, s.graphqls[g.to_u64()], x, if whole is .Some(node) { .Some(Ref { doc: at.doc, node }) } else { .None })
+                if keys.is_empty() { r.calls[c].result = .Some(one) }
+                r.settle(mut docs, s, plan, limits, x, one)
+            }
+            r.open[step] -= 1
+            return
+        }
+    }
     r.calls[c].result = .Some(link)
-    if !keys.is_empty() && link is .One(at) { r.distribute(mut docs, s, plan, limits, consumers, keys, r.calls[c].http, at) }
+    if !keys.is_empty() && link is .One(at) { r.distribute(mut docs, s, plan, limits, consumers, keys, http, at) }
     else { for x in consumers { r.settle(mut docs, s, plan, limits, x, link) } }
     r.open[step] -= 1
-    r.advance(mut docs, s, plan, limits)
+}
+
+/// Takes the value and the errors out of the answer of another GraphQL server.
+priv fn Run.unwrap(mut r: Run, docs: Docs, g: schema.Graphql, c: Consumer, reply: Option<Ref>) -> Link {
+    let .Some(at) = reply else { return r.fault("The upstream did not answer every query of the batch.") }
+    let d = docs.doc(at.doc)
+    if !(d.kind(at.node) is .Obj) || (d.get(at.node, "data") is .None && d.get(at.node, "errors") is .None) { return r.fault("The upstream reply is not a GraphQL response.") }
+    if d.get(at.node, "errors") is .Some(list) {
+        let out: Vec<Failure> = []
+        if d.kind(list) is .Arr {
+            let i = list + 1
+            let end = d.nodes[list.to_u64()].next
+            while i < end && out.len() < 100 {
+                let msg = if d.get(i, "message") is .Some(m) { d.text(m) ?? "The upstream reported an error." } else { "The upstream reported an error." }
+                let extensions: Option<Vec<u8>> = if d.get(i, "extensions") is .Some(e) { if d.kind(e) is .Obj && d.json(e).len() <= 16_384 { .Some(d.json(e).to_vec()) } else { .None } } else { .None }
+                out.push(Failure { msg, extensions })
+                i = d.nodes[i.to_u64()].next
+            }
+        }
+        if !out.is_empty() { r.remarks.push(Remark { slot: slot_of(c.step, c.at), list: out }) }
+    }
+    if d.path(at.node, ["data", g.name.clone()]) is .Some(node) { .One { at: Ref { doc: at.doc, node } } } else { .Null }
 }
 
 /// Records what a field got, and looks for more to fetch below it.
 fn Run.settle(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, c: Consumer, link: Link) {
+    if c.frame != NONE { r.resume(mut docs, s, plan, limits, c.frame, link); return }
     r.links.set(slot_of(c.step, c.at), link)
     let wrap = plan.steps[c.step.to_u64()].ty.wrap
     if !plan.steps[c.step.to_u64()].wants { return }
@@ -396,7 +575,8 @@ fn Run.distribute(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limi
     for list in nodes { firsts.push(docs.add_many(at.doc, list)) }
     for c in consumers {
         let k = c.key.to_u64()
-        let list = plan.steps[c.step.to_u64()].ty.wrap.is_list()
+        let entity = c.frame != NONE && r.frames[c.frame.to_u64()].entity != NONE
+        let list = !entity && plan.steps[c.step.to_u64()].ty.wrap.is_list()
         let link: Link = if list { .Many { doc: at.doc, first: firsts[k], count: nodes[k].len().to_u32() } }
             else if nodes[k].is_empty() { .Null } else { .One { at: Ref { doc: at.doc, node: nodes[k][0] } } }
         r.settle(mut docs, s, plan, limits, c, link)
@@ -417,7 +597,7 @@ priv fn gather(d: tape.Doc, at: u32, path: Vec<str>, depth: u64, item: u32, mut 
     if depth == path.len() {
         if item != std.u32.MAX {
             let key: Vec<u8> = []
-            if push_text(mut key, d, at, .None) { out.push((std.Vec.into_str_lossy(move key), item)) }
+            if push_text(mut key, d, at, .None) { out.push((tape.name_of(move key), item)) }
         }
         return
     }

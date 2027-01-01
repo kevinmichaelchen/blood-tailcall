@@ -1,0 +1,37 @@
+/// `httpCache`: upstream replies that are kept for as long as their `cache-control` allows. Each
+/// event loop has its own. The name of a reply holds everything that the upstream was sent.
+namespace server
+
+struct Kept { status: u16, body: Vec<u8>, extra: Extra, until: u64, used: u64 }
+
+priv const MAX_BYTES: u64 = 67_108_864
+
+fn Reactor.recall(mut r: Reactor, name: str) -> Option<Outcome> {
+    let found = false
+    if r.kept.get_view(name) is .Some(k) { found = k.until > r.now }
+    if !found { return .None }
+    let .Some(k) = r.kept.remove(name) else { return .None }
+    let out: Outcome = .Reply { status: k.status, body: k.body.clone(), extra: k.extra.clone() }
+    k.used = r.now
+    r.kept.insert(name.clone(), k)
+    .Some(out)
+}
+
+fn Reactor.keep(mut r: Reactor, s: schema.Schema, name: str, status: u16, body: Vec<u8>, extra: Extra) {
+    if status != 200 || extra.fresh == 0 || s.upstream.http_cache == 0 || body.len() > MAX_BYTES / 16 { return }
+    r.lose(name)
+    while r.kept.len() > 0 && (r.kept.len() >= s.upstream.http_cache || r.kept_bytes + body.len() > MAX_BYTES) {
+        let oldest = ""
+        let least = std.u64.MAX
+        let (names, all) = (r.kept.keys_view(), r.kept.values_view())
+        for i in 0..all.len() {
+            let rank = if all[i].until <= r.now { 0 } else { all[i].used + 1 }
+            if rank < least { least = rank; oldest = names[i].clone() }
+        }
+        r.lose(oldest)
+    }
+    r.kept_bytes += body.len()
+    r.kept.insert(name.clone(), Kept { status, body: body.clone(), extra: extra.clone(), until: r.now + extra.fresh * 1000, used: r.now })
+}
+
+priv fn Reactor.lose(mut r: Reactor, name: str) { if r.kept.remove(name) is .Some(k) { r.kept_bytes -= k.body.len() } }

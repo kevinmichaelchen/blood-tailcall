@@ -21,6 +21,14 @@ fn Loader.int(mut l: Loader, a: gql.Arg, max: u64) -> u64 {
     0
 }
 
+/// A list of strings, or a single one.
+fn Loader.texts(mut l: Loader, a: gql.Arg) -> Vec<str> {
+    let items: Vec<gql.Value> = if a.value is .List(items) { items.clone() } else { [a.value.clone()] }
+    let out: Vec<str> = []
+    for v in items { match v { .Str(text) => out.push(text.clone()), .Enum(name) => out.push(name.clone()), _ => l.fault("${a.name} must be a list of strings") } }
+    out
+}
+
 /// An option that Tailcall has and this server lacks. Turning it off is fine.
 fn Loader.unsupported(mut l: Loader, a: gql.Arg) {
     if a.value is .Bool(v) { if !v { return } }
@@ -28,7 +36,7 @@ fn Loader.unsupported(mut l: Loader, a: gql.Arg) {
     l.fault("${a.name} is not supported yet")
 }
 
-priv fn object(v: gql.Value) -> Vec<gql.ObjField> { if v is .Object(fields) { fields.clone() } else { [] } }
+fn object(v: gql.Value) -> Vec<gql.ObjField> { if v is .Object(fields) { fields.clone() } else { [] } }
 
 /// Splits `{key: .., value: .., more..}` objects, checking names against `also`.
 fn Loader.pairs(mut l: Loader, a: gql.Arg, also: str) -> Vec<(str, str, bool)> {
@@ -54,7 +62,7 @@ fn Loader.pairs(mut l: Loader, a: gql.Arg, also: str) -> Vec<(str, str, bool)> {
     out
 }
 
-priv fn header_name(s: str) -> bool {
+pub fn header_name(s: str) -> bool {
     if s.is_empty() { return false }
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -71,7 +79,7 @@ pub fn header_value(s: [u8]) -> bool {
 }
 
 /// Headers that describe the message itself. Setting them by hand would break the framing.
-priv fn framing(name: str) -> bool {
+pub fn framing(name: str) -> bool {
     match std.text.ascii_lower_str(name) {
         "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade" | "te" | "trailer" | "keep-alive" | "proxy-connection" | "expect" => true,
         _ => false,
@@ -99,7 +107,20 @@ fn Loader.read_server(mut l: Loader, d: gql.Directive) {
                             if !header_name(key) || framing(key) || !header_value(value) { l.fault("header '$key' is not allowed") }
                             l.server.headers.push(Pair { key, value })
                         }
-                    } else { l.unsupported(gql.Arg { name: "headers.${f.name}", value: f.value.clone(), pos: a.pos }) }
+                        continue
+                    }
+                    let inner = gql.Arg { name: "headers.${f.name}", value: f.value.clone(), pos: a.pos }
+                    match f.name {
+                        "cacheControl" => l.server.cache_control = l.bool(inner),
+                        "setCookies" => l.server.set_cookies = l.bool(inner),
+                        "experimental" => for name in l.texts(inner) {
+                            let low = std.text.ascii_lower_str(name)
+                            if !low.starts_with("x-") || !header_name(low) { l.fault("Experimental headers must start with 'x-' or 'X-'. Got: '$name'") }
+                            l.server.experimental.push(low)
+                        },
+                        "cors" => l.read_cors(f.value),
+                        _ => l.fault("unknown option 'headers.${f.name}'"),
+                    }
                 }
             }
             "routes" => for f in object(a.value) {
@@ -112,10 +133,43 @@ fn Loader.read_server(mut l: Loader, d: gql.Directive) {
                 }
             },
             "version" => if !(a.value == gql.Value.Enum { name: "HTTP1" }) { l.fault("version: only HTTP1 is supported") },
-            "apolloTracing" | "batchRequests" | "enableFederation" | "responseValidation" | "script" | "showcase" => l.unsupported(a),
+            "batchRequests" => l.server.batch_requests = l.bool(a),
+            "enableFederation" => l.server.federation = l.bool(a),
+            "apolloTracing" => l.server.tracing = l.bool(a),
+            "script" => for f in object(a.value) {
+                if f.name == "timeout" { l.server.script_ms = l.int(gql.Arg { name: "script.timeout", value: f.value.clone(), pos: a.pos }, 60_000) } else { l.fault("unknown option 'script.${f.name}'") }
+            },
+            "responseValidation" | "showcase" => l.unsupported(a),
             _ => l.fault("unknown option '${a.name}'"),
         }
     }
+}
+
+priv fn Loader.read_cors(mut l: Loader, v: gql.Value) {
+    let c = Cors {}
+    for f in object(v) {
+        let a = gql.Arg { name: "cors.${f.name}", value: f.value.clone(), pos: gql.Pos { line: 0, col: 0 } }
+        match f.name {
+            "allowCredentials" => c.credentials = l.bool(a),
+            "allowHeaders" => c.headers = l.texts(a),
+            "allowMethods" => c.methods = l.texts(a),
+            "allowOrigins" => c.origins = l.texts(a),
+            "allowPrivateNetwork" => c.private_network = l.bool(a),
+            "exposeHeaders" => c.expose = l.texts(a),
+            "maxAge" => c.max_age = .Some(l.int(a, std.u32.MAX.to_u64())),
+            "vary" => c.vary = l.texts(a),
+            _ => l.fault("unknown option 'cors.${f.name}'"),
+        }
+    }
+    for list in [c.headers.clone(), c.methods.clone(), c.origins.clone(), c.expose.clone(), c.vary.clone()] { for x in list { if !header_value(x) { l.fault("cors has characters that are not allowed") } } }
+    if c.credentials {
+        // A browser refuses these together, because any site could then act for the user.
+        for (list, name) in [(c.headers.clone(), "Access-Control-Allow-Headers"), (c.methods.clone(), "Access-Control-Allow-Methods"), (c.origins.clone(), "Access-Control-Allow-Origin"), (c.expose.clone(), "Access-Control-Expose-Headers")] {
+            if list.contains("*") { l.fault("Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `$name: *`") }
+        }
+    }
+    if c.credentials && c.methods.is_empty() { l.fault("Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `Access-Control-Allow-Methods: *`") }
+    l.server.cors = .Some(c)
 }
 
 fn Loader.read_upstream(mut l: Loader, d: gql.Directive) {
@@ -147,7 +201,7 @@ fn Loader.read_upstream(mut l: Loader, d: gql.Directive) {
                     match f.name {
                         "delay" => delay = l.int(inner, 60_000),
                         "maxSize" => l.upstream.batch_size = l.int(inner, 1_000_000),
-                        "headers" => if f.value != (gql.Value.List { items: [] }) { l.unsupported(inner) },
+                        "headers" => for name in l.texts(inner) { l.upstream.batch_headers.push(std.text.ascii_lower_str(name)) },
                         _ => l.fault("unknown option 'batch.${f.name}'"),
                     }
                 }
@@ -164,60 +218,89 @@ fn Loader.read_upstream(mut l: Loader, d: gql.Directive) {
                 if !found { l.fault("proxy needs a url") }
             }
             // These change speed, not results.
-            "httpCache" => if l.int(a, std.u64.MAX) > 0 { l.warnings.push("@upstream(httpCache) is not supported yet: replies are not cached") },
+            "httpCache" => l.upstream.http_cache = l.int(a, std.u64.MAX),
             "keepAliveInterval" | "keepAliveTimeout" | "keepAliveWhileIdle" | "tcpKeepAlive" => (),
-            "verifySSL" => (),
-            "http2Only" | "onRequest" | "baseURL" => l.unsupported(a),
+            "verifySSL" => if !l.bool(a) { l.fault("verifySSL: false is not supported. To trust your own certificate, name its file in SSL_CERT_FILE") },
+            "http2Only" => l.upstream.h2 = l.bool(a),
+            "onRequest" => l.upstream.on_request = .Some(l.str(a)),
+            "baseURL" => l.fault("baseURL is gone since Tailcall 1.0: write the whole address in each url"),
             _ => l.fault("unknown option '${a.name}'"),
         }
     }
 }
 
-/// Splits an `http://` address into its host and the rest, which is empty or starts with `/` or `?`.
-/// `@telemetry(export: {otlp: {url, headers}})`. Tailcall sends OTLP over gRPC, this server over HTTP.
+/// `@telemetry(export: {otlp: {url, headers}}, requestHeaders: [..])`. Tailcall sends OTLP over gRPC, this server over HTTP.
 fn Loader.read_telemetry(mut l: Loader, d: gql.Directive) needs { std.sys.Env } {
     let none = Scope { parent: 0, args: [] }
+    let export: Option<Export> = .None
+    let watched: Vec<str> = []
     for a in d.args {
-        if a.name != "export" {
-            if a.name == "requestHeaders" { if a.value != (gql.Value.List { items: [] }) { l.unsupported(a) } } else { l.fault("unknown option '${a.name}'") }
+        if a.name == "requestHeaders" {
+            for name in l.texts(a) { if header_name(name) { watched.push(std.text.ascii_lower_str(name)) } else { l.fault("'$name' is not the name of a header") } }
             continue
         }
+        if a.name != "export" { l.fault("unknown option '${a.name}'"); continue }
         for e in object(a.value) {
-            if e.name != "otlp" {
-                if e.name == "stdout" || e.name == "prometheus" || e.name == "apollo" { l.fault("export.${e.name} is not supported yet, only export.otlp") }
-                else { l.fault("unknown option 'export.${e.name}'") }
-                continue
-            }
             l.in("export")
-            l.in("otlp")
-            let url = ""
-            let headers: Vec<Pair> = []
-            for f in object(e.value) {
-                let inner = gql.Arg { name: f.name.clone(), value: f.value.clone(), pos: a.pos }
-                match f.name {
-                    "url" => url = l.fixed(l_text(f.value), none),
-                    "headers" => for (key, value, _) in move l.pairs(inner, "") {
-                        let text = l.fixed(value, none)
-                        if !header_name(key) || framing(key) || !header_value(text) { l.fault("header '$key' is not allowed") }
-                        headers.push(Pair { key, value: text })
-                    },
-                    _ => l.fault("unknown option '${f.name}'"),
+            l.in(e.name)
+            if export is .Some(_) { l.fault("only one export is allowed") }
+            match e.name {
+                "otlp" => if l.otlp(e.value, a.pos, none) is .Some(x) { export = .Some(x) },
+                "stdout" => {
+                    let pretty = false
+                    for f in object(e.value) { if f.name == "pretty" { pretty = l.bool(gql.Arg { name: "pretty", value: f.value.clone(), pos: a.pos }) } else { l.fault("unknown option '${f.name}'") } }
+                    export = .Some(.Stdout { pretty })
                 }
-            }
-            if url == "" { l.fault("url is required") }
-            else if l.split_url(url) is .Some((host, rest)) {
-                if host.port == 4317 { l.fault("port 4317 is for OTLP over gRPC, which is not supported. Use the HTTP port of the collector, usually http://${host.dial}:4318") }
-                let at = l.hosts.find_index({ x => x == host }) ?? l.hosts.len()
-                if at == l.hosts.len() { l.hosts.push(host) }
-                let base = rest
-                while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
-                let path = url_literal(if base.ends_with("/v1/traces") { base } else { "$base/v1/traces" })
-                l.telemetry = .Some(Telemetry { host: at.to_u32(), path, headers, service: std.sys.Env.var("OTEL_SERVICE_NAME") ?? "tailcall" })
+                "prometheus" => {
+                    let path = "/metrics"
+                    for f in object(e.value) {
+                        let inner = gql.Arg { name: f.name.clone(), value: f.value.clone(), pos: a.pos }
+                        match f.name {
+                            "path" => path = l.str(inner),
+                            "format" => if l.word(inner) != "text" && l.word(inner) != "TEXT" { l.fault("format '${l.word(inner)}' is not supported, only text. Prometheus reads it too") },
+                            _ => l.fault("unknown option '${f.name}'"),
+                        }
+                    }
+                    if !path.starts_with("/") { l.fault("path must start with /") }
+                    export = .Some(.Prometheus { path })
+                }
+                "apollo" => l.fault("the export to Apollo Studio is not supported"),
+                _ => l.fault("unknown option"),
             }
             l.out()
             l.out()
         }
     }
+    let .Some(export) = export else { return }
+    let every = std.num.parse_u64(std.sys.Env.var("OTEL_METRIC_EXPORT_INTERVAL") ?? "") ?? 60_000
+    l.telemetry = .Some(Telemetry { export, headers: watched, service: std.sys.Env.var_non_empty("OTEL_SERVICE_NAME") ?? "tailcall", metrics_ms: std.num.max(std.num.min(every, 86_400_000), 100) })
+}
+
+priv fn Loader.otlp(mut l: Loader, v: gql.Value, pos: gql.Pos, none: Scope) -> Option<Export> needs { std.sys.Env } {
+    let url = ""
+    let headers: Vec<Pair> = []
+    for f in object(v) {
+        let inner = gql.Arg { name: f.name.clone(), value: f.value.clone(), pos }
+        match f.name {
+            "url" => url = l.fixed(l_text(f.value), none),
+            "headers" => for (key, value, _) in move l.pairs(inner, "") {
+                let text = l.fixed(value, none)
+                if !header_name(key) || framing(key) || !header_value(text) { l.fault("header '$key' is not allowed") }
+                headers.push(Pair { key, value: text })
+            },
+            _ => l.fault("unknown option '${f.name}'"),
+        }
+    }
+    if url == "" { l.fault("url is required"); return .None }
+    let .Some((host, rest)) = l.split_url(url) else { return .None }
+    if host.port == 4317 { l.fault("port 4317 is for OTLP over gRPC, which is not supported. Use the HTTP port of the collector, usually http://${host.dial}:4318") }
+    host.h2 = false
+    let at = l.hosts.find_index({ x => x == host }) ?? l.hosts.len()
+    if at == l.hosts.len() { l.hosts.push(host) }
+    let base = rest
+    if base.ends_with("/v1/traces") { base = base[0..base.len() - 10].clone() }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    .Some(.Otlp { host: at.to_u32(), base: url_literal(base), headers })
 }
 
 priv fn l_text(v: gql.Value) -> str { if v is .Str(text) { text.clone() } else { "" } }
@@ -230,15 +313,16 @@ priv fn Loader.fixed(mut l: Loader, text: str, none: Scope) -> str needs { std.s
 }
 
 fn Loader.split_url(mut l: Loader, url: str) -> Option<(Host, str)> {
-    if url.starts_with("https://") { l.fault("https:// is not supported yet"); return .None }
-    if !url.starts_with("http://") { l.fault("'$url' is not an absolute http:// address"); return .None }
-    let rest = url[7..url.len()].clone()
+    let tls = url.starts_with("https://")
+    if !tls && !url.starts_with("http://") { l.fault("'$url' is not an absolute http:// or https:// address"); return .None }
+    let rest = url[if tls { 8 } else { 7 }..url.len()].clone()
     let end: u64 = 0
     while end < rest.len() && !(rest.byte(end) == '/' || rest.byte(end) == '?' || rest.byte(end) == '#') { end += 1 }
     let authority = rest[0..end].clone()
     if authority.contains("@") { l.fault("a user name or password in an address is not supported"); return .None }
     let name = authority.clone()
-    let port: u64 = 80
+    let usual: u64 = if tls { 443 } else { 80 }
+    let port = usual
     let bracket = authority.find("]") ?? 0
     let colon = authority.find_from(":", bracket) ?? authority.len()
     if colon < authority.len() {
@@ -252,8 +336,8 @@ fn Loader.split_url(mut l: Loader, url: str) -> Option<(Host, str)> {
         if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == ':') { good = false }
     }
     if !good { l.fault("'$authority' is not a valid host"); return .None }
-    let shown = if port == 80 && colon < authority.len() { authority[0..colon].clone() } else { authority.clone() }
-    .Some((Host { dial: name, port: port.to_u16(), authority: shown, proxied: false }, rest[end..rest.len()].clone()))
+    let shown = if port == usual && colon < authority.len() { authority[0..colon].clone() } else { authority.clone() }
+    .Some((Host { dial: name, port: port.to_u16(), authority: shown, proxied: false, tls, h2: l.upstream.h2 }, rest[end..rest.len()].clone()))
 }
 
 priv fn url_literal(s: str) -> str {
@@ -295,13 +379,16 @@ priv fn cut(move t: Template, c: str) -> (Template, Option<Template>) {
 }
 
 priv fn known_method(m: str) -> bool {
-    match m { "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => true, _ => false }
+    match m { "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD" | "CONNECT" | "TRACE" => true, _ => false }
 }
 
-fn Loader.read_http(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Source> needs { std.sys.Env } {
+fn Loader.read_http(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Vec<Op>> needs { std.sys.Env } {
     let h = Http { method: "GET", host: 0, path: Template { segs: [] }, query: [], headers: [], body: .None, batch: .None, dedupe: false }
     let url: Option<str> = .None
     let batch_key: Vec<str> = []
+    let select: Option<gql.Value> = .None
+    let on_body: Option<str> = .None
+    h.on_request = l.upstream.on_request.clone()
     let before = l.faults.len()
     for a in d.args {
         match a.name {
@@ -346,8 +433,18 @@ fn Loader.read_http(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Sou
                 for v in items { if v is .Str(text) { batch_key.push(text.clone()) } else { l.fault("batchKey must be a list of strings") } }
             }
             "dedupe" => h.dedupe = l.bool(a),
-            "encoding" => if !(a.value == gql.Value.Enum { name: "ApplicationJson" }) { l.fault("encoding: only ApplicationJson is supported yet") },
-            "onRequest" | "onResponseBody" | "select" | "input" | "output" | "baseURL" | "path" => l.unsupported(a),
+            "encoding" => match l.word(a) {
+                "ApplicationJson" => (),
+                "ApplicationXWwwFormUrlencoded" => h.form = true,
+                _ => l.fault("encoding must be ApplicationJson or ApplicationXWwwFormUrlencoded"),
+            },
+            "onRequest" => h.on_request = .Some(l.str(a)),
+            "onResponseBody" => on_body = .Some(l.str(a)),
+            "select" => select = .Some(a.value.clone()),
+            // They describe the bodies for other tools. Tailcall checks replies against `output`
+            // only with `responseValidation`, which is refused.
+            "input" | "output" => (),
+            "baseURL" | "path" => l.fault("${a.name} is gone since Tailcall 1.0: write the whole address in url"),
             _ => l.fault("unknown option '${a.name}'"),
         }
     }
@@ -356,20 +453,51 @@ fn Loader.read_http(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Sou
     l.read_url(address, scope, mut h)
     l.out()
     if !batch_key.is_empty() {
-        if h.method != "GET" || h.body is .Some(_) { l.fault("batchKey is only supported on GET requests yet") }
-        else if !l.upstream.batch { l.fault("Batching capability was used without enabling it in upstream") }
+        if !l.upstream.batch { l.fault("Batching capability was used without enabling it in upstream") }
+        else if h.method != "GET" || h.body is .Some(_) {
+            let keys: Vec<Seg> = []
+            if h.body is .Some(b) { for x in b.segs { if x is .Expr { of, path, .. } { if !(of is .Headers) { keys.push(.Expr { of, path: path.clone(), how: .Text }) } } } }
+            if keys.len() == 1 { h.batch = .Some(Batch { param: std.u64.MAX, path: batch_key, in_body: .Some(Template { segs: keys }) }) }
+            else { l.in("body"); l.fault("Request body batching requires exactly one dynamic value in the body"); l.out() }
+        }
+        else if h.query.is_empty() { l.fault("Batch key requires either body or query parameters") }
         else {
             let found: Option<u64> = .None
             for i in 0..h.query.len() {
-                if found is .None && h.query[i].value.segs.len() == 1 && h.query[i].value.uses(.Value) { found = .Some(i) }
+                if found is .None && h.query[i].value.segs.len() == 1 && (h.query[i].value.uses(.Value) || h.query[i].value.uses(.Args)) { found = .Some(i) }
             }
             if found is .Some(param) { h.batch = .Some(Batch { param, path: batch_key }) }
-            else { l.fault("batchKey needs a query parameter that is a single {{.value}} expression") }
+            else { l.fault("batchKey needs a query parameter that is a single {{.value}} or {{.args}} expression") }
         }
     }
     if l.faults.len() > before { return .None }
     l.https.push(h)
-    .Some(.Http { at: l.https.len().to_u32() - 1 })
+    let ops: Vec<Op> = [.Http { at: l.https.len().to_u32() - 1 }]
+    l.after(mut ops, on_body, select)
+    .Some(ops)
+}
+
+fn Loader.word(mut l: Loader, a: gql.Arg) -> str {
+    match a.value { .Str(text) => text.clone(), .Enum(name) => name.clone(), _ => "" }
+}
+
+/// What happens to a reply before the field sees it: a function of the script, then `select`.
+fn Loader.after(mut l: Loader, mut ops: Vec<Op>, on_body: Option<str>, select: Option<gql.Value>) needs { std.sys.Env } {
+    if on_body is .Some(name) { ops.push(l.script(name)) }
+    if select is .Some(v) {
+        l.in("select")
+        let t = l.json_template(v, .Json, Scope { parent: 0, args: [], select: true })
+        l.exprs.push(t)
+        ops.push(.Feed)
+        ops.push(.Expr { at: l.exprs.len().to_u32() - 1 })
+        l.out()
+    }
+}
+
+fn Loader.script(mut l: Loader, name: str) -> Op {
+    if l.scripts.is_empty() { l.fault("'$name' needs a script: @link(type: Script, src: ..)") }
+    l.names.push(name.clone())
+    .Script { at: l.names.len().to_u32() - 1 }
 }
 
 /// A body written as JSON text already has its own quotes and escapes, so its literal parts stay as written.
@@ -391,6 +519,14 @@ priv fn unescape_literals(mut t: Template, text: str, mut l: Loader, scope: Scop
     out
 }
 
+/// The number of a host, which every address on it shares.
+fn Loader.host(mut l: Loader, move host: Host) -> u32 {
+    if l.upstream.proxy is .Some(p) { host = Host { dial: p.dial.clone(), port: p.port, authority: host.authority, proxied: true, tls: host.tls, h2: host.h2 } }
+    if l.hosts.find_index({ x => x == host }) is .Some(i) { return i.to_u32() }
+    l.hosts.push(host)
+    l.hosts.len().to_u32() - 1
+}
+
 fn Loader.read_url(mut l: Loader, address: str, scope: Scope, mut h: Http) needs { std.sys.Env } {
     let t = l.template(address, .Text, scope, true)
     // The host must be known in advance, so that a query can never choose where requests go.
@@ -398,14 +534,13 @@ fn Loader.read_url(mut l: Loader, address: str, scope: Scope, mut h: Http) needs
         l.fault("the host in '$address' must not depend on the query")
         return
     }
-    if t.segs.len() > 1 && first.starts_with("http://") && !first[7..first.len()].contains("/") {
+    let begins: u64 = if first.starts_with("https://") { 8 } else if first.starts_with("http://") { 7 } else { 0 }
+    if t.segs.len() > 1 && begins > 0 && !first[begins..first.len()].contains("/") {
         l.fault("the host in '$address' must not depend on the query")
         return
     }
     let .Some((host, rest)) = l.split_url(first) else { return }
-    if l.upstream.proxy is .Some(p) { host = Host { dial: p.dial.clone(), port: p.port, authority: host.authority, proxied: true } }
-    let at = l.hosts.find_index({ x => x == host })
-    if at is .Some(i) { h.host = i.to_u32() } else { h.host = l.hosts.len().to_u32(); l.hosts.push(host) }
+    h.host = l.host(host)
 
     t.segs[0] = .Lit { text: if rest.starts_with("/") { rest } else { "/$rest" } }
     let (whole, _) = cut(move t, "#")
@@ -430,12 +565,12 @@ fn Loader.read_url(mut l: Loader, address: str, scope: Scope, mut h: Http) needs
     }
 }
 
-fn Loader.read_expr(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Source> needs { std.sys.Env } {
+fn Loader.read_expr(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Vec<Op>> needs { std.sys.Env } {
     let body: Option<Template> = .None
     for a in d.args {
         if a.name == "body" { body = .Some(l.json_template(a.value, .Json, scope)) } else { l.fault("unknown option '${a.name}'") }
     }
     let .Some(b) = body else { l.fault("body is required"); return .None }
     l.exprs.push(b.clone())
-    .Some(.Expr { at: l.exprs.len().to_u32() - 1 })
+    .Some([.Expr { at: l.exprs.len().to_u32() - 1 }])
 }

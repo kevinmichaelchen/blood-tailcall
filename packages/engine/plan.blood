@@ -8,6 +8,9 @@ pub enum Shape { Object, Leaf { scalar: schema.Scalar }, Enum, Typename }
 @derive(Copy, Eq)
 pub enum Args { None, Fixed { at: u32 }, PerRequest { at: u32 } }
 
+@derive(Copy)
+pub struct Variant { pub ty: u32, pub first: u32, pub last: u32 }
+
 pub struct Step {
     /// The name in the response.
     pub key: str,
@@ -15,6 +18,10 @@ pub struct Step {
     pub label: str,
     /// The member of the parent value.
     pub name: str,
+    /// The whole way down from the parent, if it is longer than that one member.
+    pub path: Vec<str> = [],
+    /// The name in the schema, for messages.
+    pub field: str,
     /// The type that declares the field, for messages and `__typename`.
     pub owner: u32,
     pub ty: schema.Ty,
@@ -26,6 +33,14 @@ pub struct Step {
     pub last: u32 = 0,
     /// This field or one below it has to be fetched.
     pub wants: bool = false,
+    /// For an interface or union: the children for each type a value can have.
+    pub variants: Vec<Variant> = [],
+    /// The member that names the type of a value.
+    pub tag: Option<str> = .None,
+    /// Who may read the field, in `Schema.guards`.
+    pub guard: Option<u32> = .None,
+    /// The value comes along with an answer of another GraphQL server.
+    pub remote: bool = false,
     pub args: Args = .None,
     /// Leaves out deprecated entries, as introspection does unless asked.
     pub hide_deprecated: bool = false,
@@ -37,6 +52,8 @@ pub struct Step {
 /// Arguments that depend on variables, built for each request.
 pub struct Pending { pub step: u32, pub args: Vec<gql.Arg>, pub defs: Vec<schema.Input>, pub pos: gql.Pos }
 
+pub struct Mark { pub step: u32, pub directives: Vec<gql.Directive> }
+
 pub struct Plan {
     pub kind: gql.OpKind,
     pub name: str,
@@ -44,6 +61,10 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub fixed: Vec<tape.Doc>,
     pub pending: Vec<Pending>,
+    /// Directives of the query that another GraphQL server has to see.
+    pub marks: Vec<Mark> = [],
+    /// What the client has to prove, in `Schema.guards`.
+    pub guards: Vec<u32> = [],
     /// Identical requests may share one execution: a query whose every call is marked `dedupe`.
     pub shareable: bool,
 }
@@ -64,6 +85,7 @@ priv struct Collector { left: u64, at: Map<str, u64> }
 
 priv fn included(list: Vec<gql.Directive>, vars: tape.Doc) -> bool {
     for d in list {
+        if d.name != "skip" && d.name != "include" { continue }
         let value = false
         for a in d.args {
             match a.value {
@@ -77,7 +99,13 @@ priv fn included(list: Vec<gql.Directive>, vars: tape.Doc) -> bool {
     true
 }
 
-priv fn Collector.collect(mut c: Collector, q: gql.Query, vars: tape.Doc, sels: u32, mut out: Vec<Merged>, mut seen: Set<str>) fails { Problem } {
+/// Whether a fragment on type `on` says anything about values of the object type `ty`.
+priv fn applies(s: schema.Schema, on: str, ty: u32) -> bool {
+    let .Some(t) = s.find(on) else { return false }
+    t == ty || s.types[t.to_u64()].possible.contains(ty)
+}
+
+priv fn Collector.collect(mut c: Collector, s: schema.Schema, q: gql.Query, vars: tape.Doc, ty: u32, sels: u32, mut out: Vec<Merged>, mut seen: Set<str>) fails { Problem } {
     for x in q.sets[sels.to_u64()] {
         if c.left == 0 { fail Problem { msg: "The query selects too many fields.", pos: .None } }
         c.left -= 1
@@ -97,9 +125,9 @@ priv fn Collector.collect(mut c: Collector, q: gql.Query, vars: tape.Doc, sels: 
             .Spread { name, directives, .. } => {
                 if !included(directives, vars) || seen.contains(name) { continue }
                 let _ = seen.insert(name.clone())
-                if q.frags.find_index({ f => f.name == name }) is .Some(i) { c.collect(q, vars, q.frags[i].sels, mut out, mut seen)? }
+                if q.frags.find_index({ f => f.name == name }) is .Some(i) { if applies(s, q.frags[i].on, ty) { c.collect(s, q, vars, ty, q.frags[i].sels, mut out, mut seen)? } }
             }
-            .Inline { directives, sels, .. } => if included(directives, vars) { c.collect(q, vars, sels, mut out, mut seen)? },
+            .Inline { on, directives, sels, .. } => if included(directives, vars) && (if on is .Some(name) { applies(s, name, ty) } else { true }) { c.collect(s, q, vars, ty, sels, mut out, mut seen)? },
         }
     }
 }
@@ -139,7 +167,88 @@ pub fn condition_vars(q: gql.Query) -> Vec<str> {
 }
 
 priv fn note(list: Vec<gql.Directive>, mut out: Vec<str>) {
-    for d in list { for a in d.args { if a.value is .Var(name) { if !out.contains(name) { out.push(name.clone()) } } } }
+    for d in list { if d.name != "skip" && d.name != "include" { continue }; for a in d.args { if a.value is .Var(name) { if !out.contains(name) { out.push(name.clone()) } } } }
+}
+
+/// The last thing a source does is to ask another GraphQL server.
+fn asks_graphql(s: schema.Schema, source: schema.Source) -> bool {
+    match source {
+        .Http(i) => s.https[i.to_u64()].speaks is .Graphql(_),
+        .Pipe(p) => { let ops = s.pipes[p.to_u64()]; if ops.is_empty() { false } else if ops[ops.len() - 1] is .Http(i) { s.https[i.to_u64()].speaks is .Graphql(_) } else { false } }
+        _ => false,
+    }
+}
+
+/// Every request a source makes may be shared with other clients.
+priv fn dedupes(s: schema.Schema, source: schema.Source) -> bool {
+    match source {
+        .Http(i) => s.https[i.to_u64()].dedupe,
+        .Pipe(p) => {
+            for o in s.pipes[p.to_u64()] {
+                match o {
+                    .Http(i) => if !s.https[i.to_u64()].dedupe { return false },
+                    .Merge(m) => for x in s.merges[m.to_u64()] { if !dedupes(s, .Pipe { at: x }) { return false } },
+                    _ => (),
+                }
+            }
+            true
+        }
+        .Entities => false,
+        _ => true,
+    }
+}
+
+/// Adds the steps below step `me` for values of the object type `owner`.
+priv fn Collector.children(mut c: Collector, s: schema.Schema, q: gql.Query, vars: tape.Doc, me: u64, owner: u32, below: Vec<u32>, mut out: Plan, mut sets: Vec<Vec<u32>>) fails { Problem } {
+    let groups: Vec<Merged> = []
+    let seen: Set<str> = Set.new()
+    c.at.clear()
+    for sels in below { c.collect(s, q, vars, owner, sels, mut groups, mut seen)? }
+    let remote = out.steps[me].remote || asks_graphql(s, out.steps[me].source)
+    for g in groups {
+        let f = q.fields[g.fields[0].to_u64()]
+        let label = std.bytes.Bytes.new()
+        tape.push_string(mut label, g.key)
+        label.push_byte(':')
+        let step = Step {
+            parent: me.to_u32(), key: g.key.clone(), label: label.to_str() ?? "", name: f.name.clone(), field: f.name.clone(), owner
+            ty: schema.Ty { base: 0, wrap: gql.Wrap {} }, shape: .Typename, source: .Parent, pos: f.pos,
+        }
+        if f.name == "__typename" { out.steps.push(step); sets.push([]); continue }
+        let .Some(def) = field_of(s, owner, f.name) else { fail Problem { msg: "Cannot query field \"${f.name}\".", pos: .Some(f.pos) } }
+        let t = s.types[def.ty.base.to_u64()]
+        step.ty = def.ty
+        step.source = def.source
+        step.tag = def.tag.clone()
+        step.guard = def.guard
+        if def.guard is .Some(x) { if !out.guards.contains(x) { out.guards.push(x) } }
+        if def.source is .Parent && def.path.len() > 0 { step.name = def.path[0].clone(); if def.path.len() > 1 { step.path = def.path.clone() } }
+        step.remote = remote && def.source is .Parent
+        step.is_type = t.meta && t.name == "__Type"
+        step.shape = match t.kind { .Object | .Interface | .Union => .Object, .Enum => .Enum, _ => .Leaf { scalar: t.scalar } }
+        if !dedupes(s, def.source) { out.shareable = false }
+        step.wants = match def.source { .Http(_) | .Pipe(_) | .Entities | .MetaType => true, .Expr(i) => !s.exprs[i.to_u64()].is_const(), _ => false }
+        if !def.args.is_empty() {
+            let dynamic = f.args.find_index({ a => has_vars(a.value) }) is .Some(_)
+            if dynamic {
+                step.args = .PerRequest { at: out.pending.len().to_u32() }
+                out.pending.push(Pending { step: out.steps.len().to_u32(), args: f.args.clone(), defs: def.args.clone(), pos: f.pos })
+            } else {
+                step.args = .Fixed { at: out.fixed.len().to_u32() }
+                out.fixed.push(build_args(s, f.args, def.args, vars, f.pos)?)
+            }
+            step.hide_deprecated = s.types[owner.to_u64()].meta
+            // Two fields that differ only in their arguments come back under their own names.
+            if step.remote && step.path.is_empty() { step.name = g.key.clone() }
+        }
+        let marks: Vec<gql.Directive> = []
+        for d in f.directives { if d.name != "skip" && d.name != "include" { marks.push(d.clone()) } }
+        if !marks.is_empty() { out.marks.push(Mark { step: out.steps.len().to_u32(), directives: marks }) }
+        let inner: Vec<u32> = []
+        for x in g.fields { inner.push(q.fields[x.to_u64()].sels) }
+        out.steps.push(step)
+        sets.push(inner)
+    }
 }
 
 /// Plans operation `at` of a validated query.
@@ -148,7 +257,7 @@ pub fn plan_operation(s: schema.Schema, q: gql.Query, at: u64, vars: tape.Doc, l
     let root = if op.kind is .Mutation { s.mutation ?? s.query } else { s.query }
     let out = Plan { kind: op.kind, name: (op.name ?? "").clone(), steps: [], fixed: [], pending: [], shareable: op.kind is .Query }
     let none = gql.Pos { line: 0, col: 0 }
-    out.steps.push(Step { key: "", label: "", name: "", owner: root, ty: schema.Ty { base: root, wrap: gql.Wrap {} }, shape: .Object, source: .Group, pos: none })
+    out.steps.push(Step { key: "", label: "", name: "", field: "", owner: root, ty: schema.Ty { base: root, wrap: gql.Wrap {} }, shape: .Object, source: .Group, pos: none })
     let c = Collector { left: limits.steps, at: Map.new() }
     // Breadth first, so the children of a step lie next to each other.
     let sets: Vec<Vec<u32>> = [[op.sels]]
@@ -157,43 +266,21 @@ pub fn plan_operation(s: schema.Schema, q: gql.Query, at: u64, vars: tape.Doc, l
         let me = next
         next += 1
         if !(out.steps[me].shape is .Object) { continue }
-        let groups: Vec<Merged> = []
-        let seen: Set<str> = Set.new()
-        c.at.clear()
-        for sels in sets[me] { c.collect(q, vars, sels, mut groups, mut seen)? }
-        let owner = out.steps[me].ty.base
+        let whole = out.steps[me].ty.base
         out.steps[me].first = out.steps.len().to_u32()
-        for g in groups {
-            let f = q.fields[g.fields[0].to_u64()]
-            let label = std.bytes.Bytes.new()
-            tape.push_string(mut label, g.key)
-            label.push_byte(':')
-            let step = Step { parent: me.to_u32(), key: g.key.clone(), label: label.to_str() ?? "", name: f.name.clone(), owner, ty: schema.Ty { base: 0, wrap: gql.Wrap {} }, shape: .Typename, source: .Parent, pos: f.pos }
-            if f.name == "__typename" { out.steps.push(step); sets.push([]); continue }
-            let .Some(def) = field_of(s, owner, f.name) else { fail Problem { msg: "Cannot query field \"${f.name}\".", pos: .Some(f.pos) } }
-            let t = s.types[def.ty.base.to_u64()]
-            step.ty = def.ty
-            step.source = def.source
-            step.is_type = t.meta && t.name == "__Type"
-            step.shape = match t.kind { .Object => .Object, .Enum => .Enum, _ => .Leaf { scalar: t.scalar } }
-            step.wants = match def.source { .Http(i) => { if !s.https[i.to_u64()].dedupe { out.shareable = false }; true }, .Expr(i) => !s.exprs[i.to_u64()].is_const(), .MetaType => true, _ => false }
-            if !def.args.is_empty() {
-                let dynamic = f.args.find_index({ a => has_vars(a.value) }) is .Some(_)
-                if dynamic {
-                    step.args = .PerRequest { at: out.pending.len().to_u32() }
-                    out.pending.push(Pending { step: out.steps.len().to_u32(), args: f.args.clone(), defs: def.args.clone(), pos: f.pos })
-                } else {
-                    step.args = .Fixed { at: out.fixed.len().to_u32() }
-                    out.fixed.push(build_args(s, f.args, def.args, vars, f.pos)?)
-                }
-                step.hide_deprecated = s.types[owner.to_u64()].meta
+        if s.types[whole.to_u64()].kind.abstract() {
+            for ty in s.types[whole.to_u64()].possible {
+                let first = out.steps.len().to_u32()
+                c.children(s, q, vars, me, ty, sets[me].clone(), mut out, mut sets)?
+                out.steps[me].variants.push(Variant { ty, first, last: out.steps.len().to_u32() })
             }
-            let inner: Vec<u32> = []
-            for x in g.fields { inner.push(q.fields[x.to_u64()].sels) }
-            out.steps.push(step)
-            sets.push(inner)
-        }
+        } else { c.children(s, q, vars, me, whole, sets[me].clone(), mut out, mut sets)? }
         out.steps[me].last = out.steps.len().to_u32()
+    }
+    for m in out.marks {
+        if !out.steps[m.step.to_u64()].remote && !asks_graphql(s, out.steps[m.step.to_u64()].source) {
+            fail Problem { msg: "Unknown directive \"@${m.directives[0].name}\".", pos: .Some(m.directives[0].pos) }
+        }
     }
     // Children come after their parents, so one pass from the end spreads `wants` upwards.
     let i = out.steps.len()

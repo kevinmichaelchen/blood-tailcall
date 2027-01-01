@@ -1,0 +1,61 @@
+/// Compares the replies of gRPC methods with the types of the fields that they fill.
+namespace schema
+
+/// `path` leads to the key of a batch, and with it to the items.
+struct Reply { at: Vec<str>, message: u32, owner: u32, field: str, path: Vec<str> }
+
+fn Loader.check_replies(mut l: Loader) {
+    for r in l.replies.clone() {
+        let name = r.field.clone()
+        let dot = name.find(".") catch { std.NotFound => name.len() }
+        if dot < name.len() { name = name[dot + 1..name.len()].clone() }
+        let t = l.types[r.owner.to_u64()]
+        let .Some(i) = t.field_at.lookup(name) else { continue }
+        let ty = t.fields[i.to_u64()].ty
+        let message = r.message
+        let listed = false
+        for k in 0..r.path.len() {
+            if k + 1 == r.path.len() { break }
+            for f in l.protos.fields(message) { if f.json == r.path[k] || f.name == r.path[k] { if f.of is .Some(o) { message = o; listed = listed || f.repeated } } }
+        }
+        l.at = r.at.clone()
+        // One item of a batch, or the items that share a key.
+        if r.path.is_empty() && ty.wrap.is_list() { l.fault("the method does not give a list") }
+        else { l.compare(message, ty.base, [], 0) }
+        l.at = []
+    }
+}
+
+priv fn Loader.compare(mut l: Loader, message: u32, ty: u32, seen: Vec<(u32, u32)>, depth: u64) {
+    if seen.contains((message, ty)) || depth > 32 { return }
+    let t = l.types[ty.to_u64()]
+    if t.kind is .Scalar && t.scalar is .Any { return }
+    if !(t.kind is .Object) {
+        // Some messages of Google are written as a plain value.
+        if !l.protos.message_name(message).starts_with("google.protobuf.") && !(t.kind is .Interface || t.kind is .Union) { l.fault("Type '${l.protos.message_name(message)}' is not assignable to type '${t.name}'") }
+        return
+    }
+    if l.protos.message_name(message).starts_with("google.protobuf.") { return }
+    let known = seen.clone()
+    known.push((message, ty))
+    let fields = l.protos.fields(message)
+    for i in 0..l.types[ty.to_u64()].fields.len() {
+        let f = l.types[ty.to_u64()].fields[i]
+        if !(f.source is .Parent) || f.path.len() > 1 { continue }
+        let name = if f.path.is_empty() { f.name.clone() } else { f.path[0].clone() }
+        let want = f.ty
+        l.in(name)
+        let hit = fields.find_index({ x => x.json == name })
+        if hit is .Some(k) {
+            let have = fields[k]
+            let inner = l.types[want.base.to_u64()]
+            let free = inner.kind is .Scalar && inner.scalar is .Any
+            if free { }
+            else if have.map { l.fault("Type 'JSON' is not assignable to type '${inner.name}'") }
+            else if have.repeated != want.wrap.is_list() { l.fault(if have.repeated { "the message has a list here" } else { "the message has no list here" }) }
+            else if have.of is .Some(o) { if have.kind is .Message { l.compare(o, want.base, known, depth + 1) } else if inner.kind.composite() { l.fault("the message has an enum here") } }
+            else if inner.kind.composite() { l.fault("the message has a plain value here") }
+        } else { l.fault("missing key: $name") }
+        l.out()
+    }
+}

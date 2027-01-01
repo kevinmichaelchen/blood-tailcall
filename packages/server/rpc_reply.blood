@@ -1,0 +1,53 @@
+/// Replies of gRPC methods.
+namespace server
+
+enum RpcReply { Good { json: Vec<u8> }, Bad { why: str }, Refused { why: str, extensions: Vec<u8> } }
+
+/// Turns the reply to a call into JSON, or into the error that the client gets to see.
+fn rpc_reply(s: schema.Schema, g: schema.Grpc, body: [u8], end: Option<RpcEnd>) -> RpcReply {
+    let .Some(e) = end else { return .Bad { why: "The upstream did not answer as a gRPC service." } }
+    if e.code != 0 {
+        let more = std.bytes.Bytes.new()
+        more.push_str("{\"grpcCode\":")
+        more.push_u64(e.code.to_u64())
+        more.push_str(",\"grpcDescription\":")
+        tape.push_string(mut more, described(e.code))
+        more.push_str(",\"grpcStatusDetails\":")
+        let details: Option<Vec<u8>> = .None
+        if e.details != "" {
+            let raw: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec_with(std.bytes.of_str(e.details), .Standard, .Lenient)?) } catch { _ => .None }
+            if raw is .Some(bytes) { details = rpc.decode_status(s.protos, bytes) }
+        }
+        if details is .Some(d) { more.push_bytes(d) } else { more.push_str("{\"details\":[]}") }
+        more.push_str(",\"grpcStatusMessage\":")
+        tape.push_string(mut more, e.message)
+        more.push_byte('}')
+        return .Refused { why: "gRPC Error: status: ${e.code}, description: `${described(e.code)}`, message: `${e.message}`", extensions: std.bytes.Bytes.into_vec(move more) }
+    }
+    if e.packed { return .Bad { why: "The upstream sent a compressed gRPC message, which is not supported." } }
+    let name = s.protos.message_name(g.output)
+    try { let json = s.protos.decode(g.output, rpc.unframe_loose(body)?)?; .Good { json } }
+    catch { rpc.Bad { msg } => .Bad { why: "Failed to parse response for type $name: $msg" } }
+}
+
+/// What the numbers stand for, in the words that Tailcall uses.
+priv fn described(code: u32) -> str {
+    match code {
+        1 => "The operation was cancelled",
+        3 => "Client specified an invalid argument",
+        4 => "Deadline expired before operation could complete",
+        5 => "Some requested entity was not found",
+        6 => "Some entity that we attempted to create already exists",
+        7 => "The caller does not have permission to execute the specified operation",
+        8 => "Some resource has been exhausted",
+        9 => "The system is not in a state required for the operation's execution",
+        10 => "The operation was aborted",
+        11 => "Operation was attempted past the valid range",
+        12 => "Operation is not implemented or not supported",
+        13 => "Internal error",
+        14 => "The service is currently unavailable",
+        15 => "Unrecoverable data loss or corruption",
+        16 => "The request does not have valid authentication credentials",
+        _ => "Unknown error",
+    }
+}

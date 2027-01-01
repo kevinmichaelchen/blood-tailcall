@@ -13,12 +13,30 @@ pub fn Schema.n_plus_one(s: Schema) -> Vec<Vec<str>> {
 /// Every path is worth showing once, and a schema can have more paths than anyone would read.
 pub const MAX_PATHS: u64 = 1000
 
+/// A source that makes a request of its own for each value.
+priv fn Schema.calls_each(s: Schema, source: Source) -> bool {
+    match source {
+        .Http(i) => {
+            let h = s.https[i.to_u64()]
+            h.batch is .None && !(if h.speaks is .Graphql(g) { s.graphqls[g.to_u64()].batch } else { false })
+        }
+        .Pipe(p) => {
+            for o in s.pipes[p.to_u64()] {
+                match o { .Http(i) => if s.calls_each(.Http { at: i }) { return true }, .Merge(m) => for x in s.merges[m.to_u64()] { if s.calls_each(.Pipe { at: x }) { return true } }, _ => () }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 priv fn visit(s: Schema, at: u32, in_list: bool, mut path: Vec<str>, mut open: Vec<(u32, bool)>, mut out: Vec<Vec<str>>) {
     if open.contains((at, in_list)) || open.len() > 64 { return }
     open.push((at, in_list))
+    for t in s.types[at.to_u64()].possible { visit(s, t, in_list, mut path, mut open, mut out) }
     for f in s.types[at.to_u64()].fields {
         if out.len() >= MAX_PATHS { break }
-        let calls = if f.source is .Http(i) { s.https[i.to_u64()].batch is .None } else { false }
+        let calls = s.calls_each(f.source)
         path.push(f.name.clone())
         if in_list && calls { out.push(path.clone()) }
         else { visit(s, f.ty.base, in_list || f.ty.wrap.is_list(), mut path, mut open, mut out) }

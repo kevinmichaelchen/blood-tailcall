@@ -4,6 +4,9 @@ Package {
     test_caps: [.Env, .Fs, .Stdio, .Net, .Process, .Clock, .Random, .Scheduler]
     deps: [
         Dep { name: "schema" }, Dep { name: "gql" }, Dep { name: "tape" }, Dep { name: "engine" }
+        Dep { name: "login", caps: [.Fs] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "rpc" }, Dep { name: "script" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

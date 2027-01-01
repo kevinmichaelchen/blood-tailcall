@@ -1,0 +1,223 @@
+/// Functions of the script: `@js` and `onResponseBody` change a value, `onRequest` changes or
+/// answers a request before it is sent.
+namespace engine
+
+enum Hooked {
+    Send,
+    /// The function gave the reply itself.
+    Answer { json: Vec<u8> },
+    Broken { why: str },
+}
+
+priv const MAX_REDIRECTS: u64 = 10
+
+/// Starts the scripts of a configuration, and checks that the functions which it names exist.
+pub fn scripts(s: schema.Schema, now_ms: f64, seed: u64) -> Vec<script.Engine> fails { script.Failed } {
+    if s.scripts.is_empty() { return [] }
+    let files: Vec<script.File> = []
+    for f in s.scripts { files.push(script.File { name: f.name.clone(), text: f.text.clone() }) }
+    let e = script.Engine.new(files, script.Limits { time_ms: std.num.max(s.server.script_ms, 1), now_ms, seed })?
+    for p in s.pipes { for op in p { if op is .Script(i) { needs(e, s.names[i.to_u64()])? } } }
+    for h in s.https { if h.on_request is .Some(name) { needs(e, name)? } }
+    [e]
+}
+
+priv fn needs(e: script.Engine, name: str) fails { script.Failed } {
+    if !e.has(name) { fail script.Failed { why: "the script has no function '$name'. Only `function $name(..)` and `var $name` can be called from outside, not `const $name`" } }
+}
+
+/// Gives a value to a function and keeps what comes back.
+fn Run.apply(mut r: Run, mut docs: Docs, name: str, value: Ref) -> Result<Ref, str> {
+    let text = std.text.from_utf8_lossy(docs.doc(value.doc).json(value.node))
+    r.work -= text.len().to_i64()
+    if docs.script.is_empty() { return .Err("There is no script.") }
+    let why = "$name must return a string with JSON."
+    let back = docs.script[0].call(name, text) catch { script.Failed { why: told } => { why = "$name: $told"; .None } }
+    let .Some(json) = back else { return .Err(why) }
+    r.work -= json.len().to_i64()
+    if r.work < 0 { return .Err("The request is too expensive.") }
+    let doc = tape.Doc.parse_str(json) catch { _ => return .Err("$name must return a string with JSON.") }
+    if r.hold(mut docs, move doc) is .Some(at) { .Ok(at) } else { .Err("The request is too expensive.") }
+}
+
+/// Shows a request to its `onRequest` function, which may change `o`.
+fn Run.hook(mut r: Run, mut docs: Docs, s: schema.Schema, name: str, mut o: Outgoing) -> Hooked {
+    for _ in 0..MAX_REDIRECTS {
+        let h = s.https[o.http.to_u64()]
+        let host = s.hosts[(o.host ?? h.host).to_u64()]
+        let asked = describe(o, h.method, host)
+        if docs.script.is_empty() { return .Broken { why: "There is no script." } }
+        let why = ""
+        let back = docs.script[0].call_json(name, asked) catch { script.Failed { why: told } => { why = told; "" } }
+        // As in Tailcall, a function that fails changes nothing.
+        if why != "" { return .Send }
+        let d = tape.Doc.parse_str(back) catch { _ => return .Broken { why: "$name gave an unusable value." } }
+        if d.get(0, "request") is .Some(at) { return replace_request(mut o, s, d, at, name) }
+        let .Some(at) = d.get(0, "response") else { return .Broken { why: "$name must return an object with a request or a response." } }
+        let status = if d.get(at, "status") is .Some(n) { std.num.parse_u64(std.text.from_utf8_lossy(d.raw(n))) ?? 0 } else { 0 }
+        let .Some(headers) = d.get(at, "headers") else { return .Broken { why: "$name: response.headers is missing." } }
+        if status < 100 || status > 999 { return .Broken { why: "$name: response.status is not an HTTP status." } }
+        if status == 301 || status == 302 {
+            if d.get(headers, "location") is .Some(l) {
+                let path = d.text(l) ?? ""
+                let cut: u64 = 0
+                while cut < o.target.len() && o.target[cut] != '?' { cut += 1 }
+                let target: Vec<u8> = []
+                if !push_path(mut target, path) { return .Broken { why: "$name: '$path' is not a path." } }
+                for i in cut..o.target.len() { target.push(o.target[i]) }
+                o.target = target
+                continue
+            }
+        }
+        let body = if d.get(at, "body") is .Some(b) { d.text(b) ?? "" } else { "" }
+        let json = std.bytes.of_str(body).clone()
+        let good = try { let _ = tape.Doc.parse(json.clone())?; true } catch { _ => false }
+        if !good { return .Broken { why: "$name: response.body must be a string with JSON." } }
+        return .Answer { json }
+    }
+    .Broken { why: "$name redirects in a circle." }
+}
+
+/// `{"request":{"uri":{..},"method","headers","body"}}`
+priv fn describe(o: Outgoing, method: str, host: schema.Host) -> str {
+    let out = std.bytes.Bytes.new()
+    let (path, query) = split_target(o.target)
+    let (name, port) = host_port(host)
+    out.push_str("{\"request\":{\"uri\":{\"path\":")
+    tape.push_string(mut out, path)
+    out.push_str(",\"query\":{")
+    let first = true
+    for (key, value) in query {
+        if !first { out.push_byte(',') }
+        first = false
+        tape.push_string(mut out, key)
+        out.push_byte(':')
+        tape.push_string(mut out, value)
+    }
+    out.push_str(if host.tls { "},\"scheme\":\"https\",\"host\":" } else { "},\"scheme\":\"http\",\"host\":" })
+    tape.push_string(mut out, name)
+    if port is .Some(p) { out.push_str(",\"port\":"); out.push_u64(p) }
+    out.push_str("},\"method\":")
+    tape.push_string(mut out, o.method ?? method)
+    out.push_str(",\"headers\":{")
+    first = true
+    for line in std.text.from_utf8_lossy(o.headers).split("\r\n") {
+        let at = line.find(": ") ?? 0
+        if at == 0 { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        tape.push_string(mut out, line[0..at])
+        out.push_byte(':')
+        tape.push_string(mut out, line[at + 2..line.len()])
+    }
+    out.push_byte('}')
+    if o.body is .Some(b) { out.push_str(",\"body\":"); tape.push_string(mut out, std.text.from_utf8_lossy(b)) }
+    out.push_str("}}")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The path, and the parameters with the last value of each name, in order.
+priv fn split_target(target: [u8]) -> (str, Vec<(str, str)>) {
+    let text = std.text.from_utf8_lossy(target)
+    let cut = text.find("?") ?? text.len()
+    let out: Vec<(str, str)> = []
+    if cut < text.len() {
+        let at: Map<str, u64> = Map.new()
+        let rest = text[cut + 1..text.len()].clone()
+        for part in rest.split("&") {
+            if part.is_empty() { continue }
+            let eq = part.find("=") ?? part.len()
+            let key = ""
+            std.enc.push_percent_decode_form_lossy(mut key, part[0..eq])
+            let value = ""
+            if eq < part.len() { std.enc.push_percent_decode_form_lossy(mut value, part[eq + 1..part.len()]) }
+            if at.lookup(key) is .Some(i) { out[i] = (key, value) } else { at.insert(key.clone(), out.len()); out.push((key, value)) }
+        }
+    }
+    (if cut == 0 { "/" } else { text[0..cut].clone() }, out)
+}
+
+priv fn host_port(h: schema.Host) -> (str, Option<u64>) {
+    let bracket = h.authority.find("]") ?? 0
+    let colon = h.authority.find_from(":", bracket) ?? h.authority.len()
+    (h.authority[0..colon].clone(), if colon < h.authority.len() { .Some(std.num.parse_u64(h.authority[colon + 1..h.authority.len()]) ?? 0) } else { .None })
+}
+
+/// Everything that could end the line or start another part of the address is escaped.
+priv fn push_path(mut out: Vec<u8>, path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 32 || b >= 127 || b == '"' || b == '<' || b == '>' || b == '`' || b == '?' || b == '#' || b == '\\' { out.push('%'); out.push_hex(b.to_u64(), 2, .Upper) } else { out.push(b) }
+    }
+    true
+}
+
+priv fn replace_request(mut o: Outgoing, s: schema.Schema, d: tape.Doc, at: u32, name: str) -> Hooked {
+    let .Some(uri) = d.get(at, "uri") else { return .Broken { why: "$name: request.uri is missing." } }
+    let .Some(method_at) = d.get(at, "method") else { return .Broken { why: "$name: request.method is missing." } }
+    let .Some(headers_at) = d.get(at, "headers") else { return .Broken { why: "$name: request.headers is missing." } }
+    let method = d.text(method_at) ?? ""
+    if !schema.header_name(method) || method == "CONNECT" { return .Broken { why: "$name: request.method is not a method." } }
+
+    let target: Vec<u8> = []
+    let path = if d.get(uri, "path") is .Some(p) { d.text(p) ?? "" } else { "" }
+    if !push_path(mut target, path) { return .Broken { why: "$name: request.uri.path must start with /." } }
+    let query: Vec<(str, str)> = []
+    if d.get(uri, "query") is .Some(q) { if !members(d, q, mut query) { return .Broken { why: "$name: the values of request.uri.query must be strings." } } }
+    let (_, before) = split_target(o.target)
+    if query == before {
+        // A batch has one name many times, which the function does not get to see.
+        let cut: u64 = 0
+        while cut < o.target.len() && o.target[cut] != '?' { cut += 1 }
+        for i in cut..o.target.len() { target.push(o.target[i]) }
+    } else {
+        for i in 0..query.len() {
+            let (key, value) = query[i]
+            target.push(if i == 0 { '?' } else { '&' })
+            push_encoded(mut target, std.bytes.of_str(key))
+            target.push('=')
+            push_encoded(mut target, std.bytes.of_str(value))
+        }
+    }
+
+    let headers: Vec<u8> = []
+    let given: Vec<(str, str)> = []
+    if !members(d, headers_at, mut given) { return .Broken { why: "$name: the values of request.headers must be strings." } }
+    for (key, value) in given {
+        let lower = std.text.ascii_lower_str(key)
+        if !schema.header_name(key) || schema.framing(lower) || !schema.header_value(value) { return .Broken { why: "$name: the header '$key' is not allowed." } }
+        push_header(mut headers, lower, std.bytes.of_str(value))
+    }
+
+    let tls = if d.get(uri, "scheme") is .Some(x) { d.text(x) == .Some("https") } else { false }
+    let authority = if d.get(uri, "host") is .Some(x) { d.text(x) ?? "" } else { "localhost" }
+    if d.get(uri, "port") is .Some(x) {
+        let port = std.text.from_utf8_lossy(d.raw(x))
+        if !(d.kind(x) is .Null) && port != (if tls { "443" } else { "80" }) { authority = "$authority:$port" }
+    }
+    let now = o.host ?? s.https[o.http.to_u64()].host
+    if s.hosts[now.to_u64()].authority != authority || s.hosts[now.to_u64()].tls != tls {
+        let .Some(i) = s.hosts.find_index({ h => h.authority == authority && h.tls == tls }) else { return .Broken { why: "$name: no source of the configuration uses the host '$authority', so a request cannot go there." } }
+        o.host = .Some(i.to_u32())
+    }
+    o.target = target
+    o.headers = headers
+    o.method = .Some(method)
+    o.body = .None
+    if d.get(at, "body") is .Some(b) { if d.text(b) is .Some(text) { o.body = .Some(std.bytes.of_str(text).clone()) } }
+    .Send
+}
+
+/// The members of an object of strings.
+priv fn members(d: tape.Doc, at: u32, mut out: Vec<(str, str)>) -> bool {
+    if !(d.kind(at) is .Obj) { return false }
+    let i = at + 1
+    let end = d.nodes[at.to_u64()].next
+    while i < end {
+        let .Some(value) = d.text(i + 1) else { return false }
+        out.push(((d.text(i) ?? "").clone(), value.clone()))
+        i = d.nodes[(i + 1).to_u64()].next
+    }
+    true
+}

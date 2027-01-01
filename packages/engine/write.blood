@@ -87,7 +87,7 @@ priv fn Writer.fail(mut w: Writer, x: Source, k: u32, msg: str, extensions: Opti
 priv fn Writer.null(mut w: Writer, x: Source, k: u32, wrap: gql.Wrap) -> bool {
     if wrap.required() {
         let st = x.plan.steps[k.to_u64()]
-        return w.fail(x, k, "Cannot return null for non-nullable field ${x.s.types[st.owner.to_u64()].name}.${st.name}.", .None)
+        return w.fail(x, k, "Cannot return null for non-nullable field ${x.s.types[st.owner.to_u64()].name}.${st.field}.", .None)
     }
     w.out.push_str("null")
     true
@@ -95,9 +95,19 @@ priv fn Writer.null(mut w: Writer, x: Source, k: u32, wrap: gql.Wrap) -> bool {
 
 /// Gives false if a required value is missing, so that the caller becomes null as well.
 priv fn Writer.object(mut w: Writer, x: Source, step: u32, at: Ref) -> bool {
+    let st = x.plan.steps[step.to_u64()]
+    if !st.variants.is_empty() {
+        let .One { first, last, at: inner, .. } = typed(x.s, st, x.docs.doc(at.doc), at) else {
+            return w.fail(x, step, "The type of a value of '${x.s.types[st.ty.base.to_u64()].name}' is missing or unknown.", .None)
+        }
+        return w.members(x, first, last, inner)
+    }
+    w.members(x, st.first, st.last, at)
+}
+
+priv fn Writer.members(mut w: Writer, x: Source, first: u32, last: u32, at: Ref) -> bool {
     w.out.push_byte('{')
-    let first = x.plan.steps[step.to_u64()].first
-    for k in first..x.plan.steps[step.to_u64()].last {
+    for k in first..last {
         if k > first { w.out.push_byte(',') }
         w.out.push_str(x.plan.steps[k.to_u64()].label)
         if !w.field(x, k, at) { return false }
@@ -117,18 +127,64 @@ priv fn Writer.field(mut w: Writer, x: Source, k: u32, at: Ref) -> bool {
     }
     w.path.push(.Key { step: k })
     let wrap = st.ty.wrap
+    if st.guard is .Some(g) {
+        if x.run.denied[g.to_u64()] is .Some(why) {
+            let _ = w.fail(x, k, "Authentication Failure: $why", .None)
+            let _ = w.path.pop() ?? Place.Index { n: 0 }
+            if !wrap.required() { w.out.push_str("null") }
+            return !wrap.required()
+        }
+    }
     let good = match st.source {
-        .Parent => if x.docs.doc(at.doc).get(at.node, st.name) is .Some(node) { w.value(x, k, Ref { doc: at.doc, node }, wrap) } else if groups(x.s, st) { w.value(x, k, HERE_ROOT, wrap) } else { w.null(x, k, wrap) },
+        .Parent => if (if st.path.is_empty() { x.docs.doc(at.doc).get(at.node, st.name) } else { x.docs.doc(at.doc).path(at.node, st.path) }) is .Some(node) { w.value(x, k, Ref { doc: at.doc, node }, wrap) } else if groups(x.s, st) { w.value(x, k, HERE_ROOT, wrap) } else { w.null(x, k, wrap) },
         .Group => w.value(x, k, HERE_ROOT, wrap),
         .MetaSchema => w.value(x, k, Ref { doc: META_DOC, node: x.docs.doc(META_DOC).get(0, "schema") ?? 0 }, wrap),
         .Expr(i) => if x.s.exprs[i.to_u64()].is_const() { w.value(x, k, Ref { doc: FIRST_EXPR + i, node: 0 }, wrap) } else { w.linked(x, k, at, wrap) },
-        .Http(_) | .MetaType => w.linked(x, k, at, wrap),
+        .Http(_) | .Pipe(_) | .MetaType => w.linked(x, k, at, wrap),
+        .Entities => w.entities(x, k, at, wrap),
     }
     let _ = w.path.pop() ?? Place.Index { n: 0 }
     good
 }
 
+/// The entities for a list of representations, each with the type that its representation names.
+priv fn Writer.entities(mut w: Writer, x: Source, k: u32, at: Ref, wrap: gql.Wrap) -> bool {
+    let .One(list) = x.run.links.find(slot_of(k, at)) ?? Link.Null else { return w.null(x, k, wrap) }
+    let d = x.docs.doc(list.doc)
+    let st = x.plan.steps[k.to_u64()]
+    w.out.push_byte('[')
+    let node = list.node + 1
+    let n: u32 = 0
+    while node < d.nodes[list.node.to_u64()].next {
+        if n > 0 { w.out.push_byte(',') }
+        w.path.push(.Index { n })
+        let start = w.out.len()
+        let good = false
+        let one = Ref { doc: list.doc, node }
+        match x.run.links.find(slot_of(k, one)) ?? Link.Null {
+            .One(to) => if x.docs.doc(to.doc).kind(to.node) is .Obj {
+                let ty = if d.get(node, "__typename") is .Some(t) { x.s.find(d.text(t) ?? "") ?? NONE } else { NONE }
+                for v in st.variants { if v.ty == ty { good = w.members(x, v.first, v.last, to) } }
+            },
+            .Failed(f) => { let failure = x.run.failures[f.to_u64()]; let _ = w.fail(x, k, failure.msg, failure.extensions) }
+            _ => (),
+        }
+        let _ = w.path.pop() ?? Place.Index { n: 0 }
+        if w.dead { return false }
+        if !good { w.out.truncate(start); w.out.push_str("null") }
+        node = d.nodes[node.to_u64()].next
+        n += 1
+    }
+    w.out.push_byte(']')
+    true
+}
+
 priv fn Writer.linked(mut w: Writer, x: Source, k: u32, at: Ref, wrap: gql.Wrap) -> bool {
+    let remarks: u64 = 0
+    for r in x.run.remarks {
+        if r.slot != slot_of(k, at) { continue }
+        for f in r.list { let _ = w.fail(x, k, f.msg, f.extensions); remarks += 1 }
+    }
     match x.run.links.find(slot_of(k, at)) ?? Link.Null {
         .One(to) => w.value(x, k, to, wrap),
         .Failed(f) => {
@@ -156,7 +212,7 @@ priv fn Writer.linked(mut w: Writer, x: Source, k: u32, at: Ref, wrap: gql.Wrap)
             w.out.push_byte(']')
             true
         }
-        .Null | .Wait => w.null(x, k, wrap),
+        .Null | .Wait => if remarks > 0 { if !wrap.required() { w.out.push_str("null") }; !wrap.required() } else { w.null(x, k, wrap) },
     }
 }
 
@@ -234,6 +290,7 @@ priv fn Writer.enum_value(mut w: Writer, x: Source, k: u32, at: Ref) -> bool {
     if d.kind(at.node) is .Str {
         let raw = d.raw(at.node)
         for v in t.values { if std.bytes.cmp(raw, v.name) is .Equal { w.out.push_bytes(d.json(at.node)); return true } }
+        for v in t.values { for a in v.aliases { if std.bytes.cmp(raw, a) is .Equal { w.quoted(std.bytes.of_str(v.name)); return true } } }
     }
     w.mismatch(x, k, at)
 }
@@ -272,6 +329,10 @@ priv fn Writer.leaf(mut w: Writer, x: Source, k: u32, at: Ref, scalar: schema.Sc
             .Int => { w.out.push_str(if whole(d.raw(at.node)) == .Some(0) { "false" } else { "true" }); return true }
             _ => (),
         },
+        _ => {
+            let good = if d.nodes[at.node.to_u64()].escaped { scalar_good(scalar, kind, tape.unescape(d.raw(at.node))) } else { scalar_good(scalar, kind, d.raw(at.node)) }
+            if good { w.out.push_bytes(d.json(at.node)); return true }
+        }
     }
     w.mismatch(x, k, at)
 }

@@ -510,7 +510,7 @@ pub fn parse_sdl(src: [u8]) -> Sdl fails { Bad } {
         let body: Body = match word {
             "scalar" => .Scalar,
             "type" => .Object { implements, fields: p.field_defs()? },
-            "interface" => .Interface { fields: p.field_defs()? },
+            "interface" => .Interface { implements, fields: p.field_defs()? },
             "union" => {
                 p.need('=')?
                 .Union { members: p.names('|')? }

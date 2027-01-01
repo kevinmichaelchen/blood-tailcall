@@ -22,11 +22,11 @@ const EXPORT_TIMEOUT_MS: u64 = 10_000
 
 fn Reactor.new_id(mut r: Reactor) -> u64 { let n = r.ids.next(); if n == 0 { 1 } else { n } }
 
-fn Reactor.recording(r: Reactor, t: Trace) -> bool { r.export && t.flags & 1 == 1 }
+fn Reactor.recording(r: Reactor, t: Trace) -> bool { r.export && t.flags & 1 == 1 && t.start != 0 }
 
 /// Reads the context of a request, or starts a new trace.
 fn Reactor.baton(mut r: Reactor, rx: [u8], head: http.RequestHead) -> Baton needs { std.sys.Clock } {
-    let start: i64 = if r.export { std.sys.Clock.wall().ns } else { 0 }
+    let start: i64 = if r.measure { std.sys.Clock.wall().ns } else { 0 }
     let baggage = joined(rx, head, "baggage")
     if parse_parent(joined(rx, head, "traceparent")) is .Some(from) {
         let t = Trace { hi: from.hi, lo: from.lo, span: r.new_id(), parent: from.parent, flags: from.flags, start }
@@ -34,6 +34,13 @@ fn Reactor.baton(mut r: Reactor, rx: [u8], head: http.RequestHead) -> Baton need
     }
     // Sampled, as a server without its own sampler would: the next service decides what to keep.
     Baton { trace: Trace { hi: r.new_id(), lo: r.new_id(), span: r.new_id(), flags: 1, start }, state: "", baggage }
+}
+
+/// Keeps headers of a client until its span ends.
+fn Reactor.watch(mut r: Reactor, names: Vec<str>, rx: [u8], head: http.RequestHead, span: u64) {
+    let list: Vec<(str, str)> = []
+    for name in names { let value = joined(rx, head, name); if value != "" { list.push(("http.request.header.$name", value)) } }
+    if !list.is_empty() { r.watched.insert(span, list) }
 }
 
 /// Every header line named `name`, joined with commas. Empty if there is none.
@@ -83,7 +90,7 @@ priv fn hex(s: str, from: u64, to: u64) -> Option<u64> {
 /// The span that an upstream call runs in, as the upstream gets to see it.
 fn Reactor.child(mut r: Reactor, t: Trace) -> Trace needs { std.sys.Clock } {
     if r.recording(t) { return Trace { hi: t.hi, lo: t.lo, span: r.new_id(), parent: t.span, flags: t.flags, start: std.sys.Clock.wall().ns } }
-    Trace { hi: t.hi, lo: t.lo, span: if t.parent != 0 { t.parent } else { t.span }, parent: 0, flags: t.flags, start: 0 }
+    Trace { hi: t.hi, lo: t.lo, span: if t.parent != 0 { t.parent } else { t.span }, parent: 0, flags: t.flags, start: if r.measure { std.sys.Clock.wall().ns } else { 0 } }
 }
 
 /// Adds the context to an upstream request. Headers set in the configuration win.
@@ -169,6 +176,7 @@ priv fn short(s: str) -> str { if s.len() <= 2048 { s.clone() } else { std.text.
 
 /// Ends the span of one client's request. `label` is the kind and name of the operation.
 fn Reactor.ended_request(mut r: Reactor, s: schema.Schema, t: Trace, origin: Origin, status: u16, errors: u64, label: (str, str)) needs { std.sys.Clock } {
+    if r.measure { r.tally.add(NONE, status, std.sys.Clock.wall().ns - t.start) }
     if !r.recording(t) { return }
     let (kind, name) = label
     let facts = Facts {
@@ -178,6 +186,7 @@ fn Reactor.ended_request(mut r: Reactor, s: schema.Schema, t: Trace, origin: Ori
     }
     if kind != "" { facts.texts.push(("graphql.operation.type", kind.clone())) }
     if name != "" { facts.texts.push(("graphql.operation.name", name.clone())) }
+    if r.watched.remove(t.span) is .Some(list) { for (key, value) in list { facts.texts.push((key.clone(), value.clone())) } }
     r.ended(t, .Server, "POST ${s.server.graphql_path}", origin, facts)
 }
 
@@ -187,13 +196,16 @@ fn Reactor.ended_fetch(mut r: Reactor, s: schema.Schema, f: u32, status: u16, wh
     let at = f.to_u64()
     let mine = r.fetches[at].key is .None || r.fetches[at].owner
     let h = s.https[r.fetches[at].http.to_u64()]
-    let host = s.hosts[h.host.to_u64()]
-    let name = "${h.method} ${route(h.path)}"
+    let host = s.hosts[r.fetches[at].host.to_u64()]
+    if r.measure && mine { r.tally.add(r.fetches[at].http, status, std.sys.Clock.wall().ns - r.fetches[at].trace.start) }
+    if !r.export { return }
+    let name = "${h.method} ${source_name(s, h)}"
     for i in 0..r.fetches[at].waiters.len() {
         let w = r.fetches[at].waiters[i].trace
         if !r.recording(w) { continue }
         let own = mine && i == 0
-        let url = "http://${host.authority}${target_of(r.fetches[at].tx)}"
+        let scheme = if host.tls { "https" } else { "http" }
+        let url = "$scheme://${host.authority}${target_of(r.fetches[at].tx)}"
         let colon = host.authority.rfind(":") ?? host.authority.len()
         let named = if host.proxied { host.authority[0..colon].clone() } else { host.dial.clone() }
         let facts = Facts { texts: [("http.request.method", h.method.clone()), ("url.full", url), ("server.address", named)], numbers: [], bad: "" }
@@ -201,7 +213,11 @@ fn Reactor.ended_fetch(mut r: Reactor, s: schema.Schema, f: u32, status: u16, wh
         if status > 0 { facts.numbers.push(("http.response.status_code", status.to_u64())) }
         if status >= 400 { facts.bad = "HTTP $status"; facts.texts.push(("error.type", "$status")) }
         if why != "" { facts.bad = why.clone(); facts.texts.push(("error.type", "_OTHER")) }
-        if own { r.ended(r.fetches[at].trace, .Client, name, Origin {}, facts); continue }
+        if own {
+            if facts.bad != "" { r.note(.Warn, "$name: ${facts.bad}", r.fetches[at].trace) }
+            r.ended(r.fetches[at].trace, .Client, name, Origin {}, facts)
+            continue
+        }
         facts.texts.push(("tailcall.shared", "true"))
         let origin = Origin { trace: if mine { .Some(r.fetches[at].trace) } else { r.fetches[at].origin.trace } }
         let t = Trace { hi: w.hi, lo: w.lo, span: r.new_id(), parent: w.span, flags: w.flags, start: r.fetches[at].waiters[i].since }
@@ -210,7 +226,7 @@ fn Reactor.ended_fetch(mut r: Reactor, s: schema.Schema, f: u32, status: u16, wh
 }
 
 /// The path as the configuration has it, so that spans of one field have one name.
-priv fn route(t: schema.Template) -> str {
+fn route(t: schema.Template) -> str {
     let out = ""
     for x in t.segs {
         match x {
@@ -235,75 +251,154 @@ priv fn target_of(tx: std.bytes.Bytes) -> str {
     text[slash..text.len()].clone()
 }
 
-/// Sends the collected spans, one batch at a time. Nothing waits for the answer.
-fn Reactor.export_spans(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if r.span_count == 0 || r.exporting || (r.now < r.export_at && r.span_count < MAX_SPANS) { return }
-    let .Some(out) = s.telemetry else { return }
-    let host = s.hosts[out.host.to_u64()]
-    let open = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":"
-    let middle = std.bytes.Bytes.new()
-    middle.push_str(open)
-    tape.push_string(mut middle, out.service)
-    middle.push_str("}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"blood-tailcall\"},\"spans\":[")
-    let close = "]}]}]}"
-    let f = r.new_fetch()
-    let at = f.to_u64()
-    let tx = std.mem.replace(mut r.fetches[at].tx, std.bytes.Bytes.new())
-    tx.clear()
-    tx.push_str("POST ")
-    tx.push_str(out.path)
-    tx.push_str(" HTTP/1.1\r\nhost: ")
-    tx.push_str(host.authority)
-    tx.push_str("\r\ncontent-type: application/json\r\nuser-agent: blood-tailcall\r\n")
-    for h in out.headers { tx.push_str(h.key); tx.push_str(": "); tx.push_str(h.value); tx.push_str("\r\n") }
-    tx.push_str("content-length: ")
-    tx.push_u64(middle.len() + r.spans.len() + close.len())
-    tx.push_str("\r\n\r\n")
-    tx.push_bytes(middle.view_of())
-    tx.push_bytes(r.spans.view_of())
-    tx.push_str(close)
-    r.fetches[at].tx = tx
-    r.fetches[at].live = true
-    r.fetches[at].host = out.host
-    r.fetches[at].get = false
-    r.fetches[at].waiters = []
-    r.fetches[at].key = .None
-    r.fetches[at].owner = false
-    r.fetches[at].tries = 0
-    r.fetches[at].retried = false
-    r.fetches[at].conn = NONE
-    r.fetches[at].spans = r.span_count
-    r.fetches[at].deadline = r.now + EXPORT_TIMEOUT_MS
-    r.exporting = true
-    r.span_count = 0
-    if r.spans.cap() > 1_048_576 { r.spans = std.bytes.Bytes.new() } else { r.spans.clear() }
-    r.hosts[out.host.to_u64()].queue.push_back(f)
-    r.pump(s, out.host)
+/// What is being sent to the collector.
+@derive(Copy, Eq)
+enum Signal { None, Spans, Logs, Metrics }
+
+@derive(Copy, Eq)
+enum Level { Info, Warn }
+
+/// A log record. With a trace it belongs to a span.
+fn Reactor.note(mut r: Reactor, level: Level, text: str, t: Trace) needs { std.sys.Clock } {
+    if !r.export { return }
+    if r.logs.len() > MAX_WAITING { r.lost += 1; return }
+    if r.log_count == 0 { r.logs_at = r.now + EXPORT_MS } else { r.logs.push_byte(',') }
+    r.log_count += 1
+    let now = std.sys.Clock.wall().ns
+    r.logs.push_str("{\"timeUnixNano\":\"$now\",\"observedTimeUnixNano\":\"$now\",\"severityNumber\":${if level is .Info { "9" } else { "13" }},\"severityText\":\"${if level is .Info { "INFO" } else { "WARN" }}\",\"body\":{\"stringValue\":")
+    tape.push_string(mut r.logs, short(text))
+    r.logs.push_byte('}')
+    if t.span != 0 { r.logs.push_byte(','); push_ids(mut r.logs, t); r.logs.push_str(",\"flags\":${t.flags}") }
+    r.logs.push_byte('}')
 }
 
-/// Takes note of how an export went. Spans that did not arrive are gone.
+/// Sends what has been collected: spans and logs about once a second, and metrics from the first loop.
+fn Reactor.export_all(mut r: Reactor, s: schema.Schema, me: u64, table: std.sync.Mutex<Tally>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
+    let .Some(t) = s.telemetry else { return }
+    if r.span_count > 0 && !r.sending.contains(.Spans) && (r.now >= r.export_at || r.span_count >= MAX_SPANS) {
+        let list = std.mem.replace(mut r.spans, std.bytes.Bytes.new())
+        let n = std.mem.replace(mut r.span_count, 0)
+        r.ship(s, t, .Spans, n, "Spans", "spans", list)
+    }
+    if r.log_count > 0 && !r.sending.contains(.Logs) && (r.now >= r.logs_at || r.log_count >= MAX_SPANS) {
+        let list = std.mem.replace(mut r.logs, std.bytes.Bytes.new())
+        let n = std.mem.replace(mut r.log_count, 0)
+        r.ship(s, t, .Logs, n, "Logs", "logRecords", list)
+    }
+    if me != 0 || r.now < r.metrics_at || r.sending.contains(.Metrics) { return }
+    r.metrics_at = r.now + t.metrics_ms
+    let list = std.bytes.Bytes.new()
+    let now = std.sys.Clock.wall().ns
+    let since = r.since
+    table.with { mut all => all.otlp(s, since, now, mut list) }
+    r.ship(s, t, .Metrics, 1, "Metrics", "metrics", list)
+}
+
+/// Wraps a list for the collector and sends it, or writes it out. Nothing waits for the answer.
+priv fn Reactor.ship(mut r: Reactor, s: schema.Schema, t: schema.Telemetry, what: Signal, count: u64, outer: str, inner: str, list: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, tls.Tls } {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"resource$outer\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":")
+    tape.push_string(mut body, t.service)
+    body.push_str("}}]},\"scope$outer\":[{\"scope\":{\"name\":\"blood-tailcall\"},\"$inner\":[")
+    body.push_bytes(list.view_of())
+    body.push_str("]}]}]}")
+    match t.export {
+        .Prometheus { .. } => (),
+        .Stdout(pretty) => {
+            let text = std.text.from_utf8_lossy(body.view_of())
+            std.sys.Stdio.write_out(if pretty { indented(text) } else { "$text\n" }) catch { _ => () }
+        }
+        .Otlp { host: to, base, headers } => {
+            let host = s.hosts[to.to_u64()]
+            let f = r.new_fetch()
+            let at = f.to_u64()
+            let tx = std.mem.replace(mut r.fetches[at].tx, std.bytes.Bytes.new())
+            tx.clear()
+            tx.push_str("POST $base/v1/${match what { .Logs => "logs", .Metrics => "metrics", _ => "traces" }} HTTP/1.1\r\nhost: ")
+            tx.push_str(host.authority)
+            tx.push_str("\r\ncontent-type: application/json\r\nuser-agent: blood-tailcall\r\n")
+            for h in headers { tx.push_str(h.key); tx.push_str(": "); tx.push_str(h.value); tx.push_str("\r\n") }
+            tx.push_str("content-length: ${body.len()}\r\n\r\n")
+            tx.push_bytes(body.view_of())
+            r.fetches[at].tx = tx
+            r.fetches[at].live = true
+            r.fetches[at].host = to
+            r.fetches[at].get = false
+            r.fetches[at].waiters = []
+            r.fetches[at].key = .None
+            r.fetches[at].owner = false
+            r.fetches[at].tries = 0
+            r.fetches[at].retried = false
+            r.fetches[at].conn = NONE
+            r.fetches[at].signal = what
+            r.fetches[at].records = count
+            r.fetches[at].deadline = r.now + EXPORT_TIMEOUT_MS
+            r.sending.push(what)
+            r.hosts[to.to_u64()].queue.push_back(f)
+            r.pump(s, to)
+        }
+    }
+}
+
+/// Puts JSON on many lines, for people.
+fn indented(json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let quoted = false
+    let skip = false
+    let src = std.bytes.of_str(json)
+    for i in 0..src.len() {
+        let b = src[i]
+        if quoted {
+            out.push_byte(b)
+            if skip { skip = false } else if b == '\\' { skip = true } else if b == '"' { quoted = false }
+            continue
+        }
+        let empty = i + 1 < src.len() && (src[i + 1] == ']' || src[i + 1] == '}')
+        match b {
+            '"' => { quoted = true; out.push_byte(b) }
+            '{' | '[' => { out.push_byte(b); if !empty { depth += 1; new_line(mut out, depth) } }
+            '}' | ']' => { if i > 0 && !(src[i - 1] == '{' || src[i - 1] == '[') { depth -= 1; new_line(mut out, depth) }; out.push_byte(b) }
+            ',' => { out.push_byte(b); new_line(mut out, depth) }
+            ':' => out.push_str(": "),
+            _ => out.push_byte(b),
+        }
+    }
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+
+priv fn new_line(mut out: std.bytes.Bytes, depth: u64) { out.push_byte('\n'); for _ in 0..depth { out.push_str("  ") } }
+
+/// Takes note of how an export went. What did not arrive is gone. Metrics count from the start, so
+/// the next export has everything that a lost one had.
 fn Reactor.exported(mut r: Reactor, f: u32, status: u16, why: str) {
-    r.exporting = false
-    let n = r.fetches[f.to_u64()].spans
-    r.fetches[f.to_u64()].spans = 0
+    let what = r.fetches[f.to_u64()].signal
+    let n = if what is .Metrics { 0 } else { r.fetches[f.to_u64()].records }
+    r.sending.retain({ x => x != what })
+    r.fetches[f.to_u64()].signal = .None
     if why == "" && status >= 200 && status < 300 { r.sent += n; return }
     r.lost += n
     r.trouble = if why != "" { why.clone() } else { "The collector answered with status $status." }
 }
 
-/// Tells the operator when spans start to get lost and when they arrive again. `state` is shared by
-/// all loops: 0 is fine, otherwise spans are being lost.
+/// Tells the operator when records start to get lost and when they arrive again. `state` is shared by
+/// all loops: 0 is fine, otherwise records are being lost.
 fn Reactor.report(mut r: Reactor, state: std.sync.Atomic<u64>) needs { std.sys.Stdio } {
     if r.lost > 0 {
-        let why = if r.trouble != "" { r.trouble.clone() } else { "More spans than the collector takes." }
+        let why = if r.trouble != "" { r.trouble.clone() } else { "More of it than the collector takes." }
         if state.fetch_add(r.lost, .AcqRel) == 0 { std.sys.Stdio.eprintln(" WARN Telemetry is being lost. $why") }
         r.trouble = ""
     } else if r.sent > 0 && state.load(.Relaxed) > 0 {
         let n = state.swap(0, .AcqRel)
-        if n > 0 { std.sys.Stdio.eprintln(" INFO Telemetry arrives again. $n spans were lost.") }
+        if n > 0 { std.sys.Stdio.eprintln(" INFO Telemetry arrives again. $n spans and log records were lost.") }
     }
     r.lost = 0
     r.sent = 0
+}
+
+test "pretty JSON" {
+    assert indented("{\"a\":[1,{}],\"b\":\"x,\\\"{\"}") == "{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": \"x,\\\"{\"\n}\n"
 }
 
 test "trace context is read strictly" {

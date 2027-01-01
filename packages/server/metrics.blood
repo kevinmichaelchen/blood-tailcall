@@ -1,0 +1,205 @@
+/// Counting requests, for Prometheus and for OTLP. Each event loop counts on its own and adds what
+/// is new to a table that all loops share.
+namespace server
+
+/// Upper ends in seconds, as the semantic conventions of OpenTelemetry suggest.
+priv const BOUNDS: [str; 14] = ["0.005", "0.01", "0.025", "0.05", "0.075", "0.1", "0.25", "0.5", "0.75", "1", "2.5", "5", "7.5", "10"]
+priv const BOUNDS_NS: [u64; 14] = [5_000_000, 10_000_000, 25_000_000, 50_000_000, 75_000_000, 100_000_000, 250_000_000, 500_000_000, 750_000_000, 1_000_000_000, 2_500_000_000, 5_000_000_000, 7_500_000_000, 10_000_000_000]
+
+/// Requests with the same labels.
+struct Series { count: u64 = 0, sum_ns: u64 = 0, buckets: Vec<u64> }
+
+/// Counts by key: 32 bits for the source, `NONE` for requests of clients, and then the status.
+struct Tally { series: Map<u64, Series>, hits: u64 = 0, misses: u64 = 0, dirty: bool = false }
+
+fn Tally.new() -> Tally { Tally { series: Map.new() } }
+
+fn Tally.add(mut t: Tally, source: u32, status: u16, ns: i64) {
+    let key = (source.to_u64() << 32) | status.to_u64()
+    let took = std.num.max(ns, 0).to_u64()
+    let s = t.series.remove(key) ?? Series { buckets: Vec.filled(15, 0) }
+    s.count += 1
+    s.sum_ns += std.num.min(took, 1_000_000_000_000)
+    let i: u64 = 0
+    while i < 14 && took > BOUNDS_NS[i] { i += 1 }
+    s.buckets[i] += 1
+    t.series.insert(key, s)
+    t.dirty = true
+}
+
+/// Moves everything that was counted here to `to`.
+fn Tally.pour(mut t: Tally, mut to: Tally) {
+    for (key, x) in t.series.entries() {
+        let s = to.series.remove(key) ?? Series { buckets: Vec.filled(15, 0) }
+        s.count += x.count
+        s.sum_ns += x.sum_ns
+        for i in 0..15 { s.buckets[i] += x.buckets[i] }
+        to.series.insert(key, s)
+    }
+    to.hits += t.hits
+    to.misses += t.misses
+    t.series.clear()
+    t.hits = 0
+    t.misses = 0
+    t.dirty = false
+}
+
+/// The labels of a series.
+priv fn labels(s: schema.Schema, key: u64) -> Vec<(str, str)> {
+    let source = (key >> 32).to_u32()
+    let status = key & 0xffff_ffff
+    let out: Vec<(str, str)> = []
+    if source == NONE { out.push(("http.request.method", "POST")); out.push(("http.route", s.server.graphql_path.clone())) }
+    else {
+        let h = s.https[source.to_u64()]
+        out.push(("http.request.method", h.method.clone()))
+        out.push(("server.address", s.hosts[h.host.to_u64()].authority.clone()))
+        out.push(("http.route", source_name(s, h)))
+    }
+    if status > 0 { out.push(("http.response.status_code", "$status")) } else { out.push(("error.type", "_OTHER")) }
+    out
+}
+
+/// The path of a source as the configuration has it.
+fn source_name(s: schema.Schema, h: schema.Http) -> str { if h.speaks is .Grpc(g) { s.grpcs[g.to_u64()].path.clone() } else { route(h.path) } }
+
+priv fn sorted(t: Tally) -> Vec<u64> {
+    let keys = t.series.keys()
+    keys.sort()
+    keys
+}
+
+priv fn seconds(ns: u64) -> str {
+    let rest = "${ns % 1_000_000_000}"
+    while rest.len() < 9 { rest = "0$rest" }
+    "${ns / 1_000_000_000}.$rest"
+}
+
+/// The text that Prometheus reads.
+fn Tally.prometheus(t: Tally, s: schema.Schema, service: str, mut out: std.bytes.Bytes) {
+    out.push_str("# TYPE target_info gauge\ntarget_info{service_name=")
+    push_label(mut out, service)
+    out.push_str("} 1\n")
+    let keys = sorted(t)
+    for (name, help, client) in [("http_server", "Requests of clients", false), ("http_client", "Requests to upstreams", true)] {
+        out.push_str("# HELP ${name}_request_count_total $help.\n# TYPE ${name}_request_count_total counter\n")
+        for key in keys {
+            if ((key >> 32).to_u32() != NONE) != client { continue }
+            let x = t.series.lookup(key) ?? continue
+            out.push_str("${name}_request_count_total{")
+            push_labels(mut out, labels(s, key))
+            out.push_str("} ${x.count}\n")
+        }
+        out.push_str("# HELP ${name}_request_duration_seconds $help, by time.\n# TYPE ${name}_request_duration_seconds histogram\n")
+        for key in keys {
+            if ((key >> 32).to_u32() != NONE) != client { continue }
+            let x = t.series.lookup(key) ?? continue
+            let sum: u64 = 0
+            let text = std.bytes.Bytes.new()
+            push_labels(mut text, labels(s, key))
+            for i in 0..15 {
+                sum += x.buckets[i]
+                out.push_str("${name}_request_duration_seconds_bucket{")
+                out.push_bytes(text.view_of())
+                out.push_str(",le=\"${if i < 14 { BOUNDS[i] } else { "+Inf" }}\"} $sum\n")
+            }
+            out.push_str("${name}_request_duration_seconds_sum{")
+            out.push_bytes(text.view_of())
+            out.push_str("} ${seconds(x.sum_ns)}\n${name}_request_duration_seconds_count{")
+            out.push_bytes(text.view_of())
+            out.push_str("} ${x.count}\n")
+        }
+    }
+    if s.upstream.http_cache > 0 { out.push_str("# HELP cache_hit_rate The part of cacheable requests that httpCache answered.\n# TYPE cache_hit_rate gauge\ncache_hit_rate ${t.rate()}\n") }
+}
+
+priv fn Tally.rate(t: Tally) -> str {
+    let all = t.hits + t.misses
+    if all == 0 { return "0" }
+    let part = "${t.hits * 10_000 / all}"
+    if t.hits == all { return "1" }
+    while part.len() < 4 { part = "0$part" }
+    "0.$part"
+}
+
+priv fn push_label(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte('"')
+    for b in std.bytes.of_str(value) { if b == '"' || b == '\\' { out.push_byte('\\') }; if b == '\n' { out.push_str("\\n") } else { out.push_byte(b) } }
+    out.push_byte('"')
+}
+
+priv fn push_labels(mut out: std.bytes.Bytes, list: Vec<(str, str)>) {
+    for i in 0..list.len() {
+        let (key, value) = list[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str(key.replace(".", "_"))
+        out.push_byte('=')
+        push_label(mut out, value)
+    }
+}
+
+/// The list of metrics in an OTLP export, counted since `start`.
+fn Tally.otlp(t: Tally, s: schema.Schema, start: i64, now: i64, mut out: std.bytes.Bytes) {
+    let keys = sorted(t)
+    let first = true
+    for (name, client) in [("http.server.request", false), ("http.client.request", true)] {
+        for timed in [false, true] {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str(if timed { "{\"name\":\"$name.duration\",\"unit\":\"s\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[" } else { "{\"name\":\"$name.count\",\"unit\":\"{request}\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[" })
+            let none = true
+            for key in keys {
+                if ((key >> 32).to_u32() != NONE) != client { continue }
+                let x = t.series.lookup(key) ?? continue
+                if !none { out.push_byte(',') }
+                none = false
+                out.push_str("{\"startTimeUnixNano\":\"$start\",\"timeUnixNano\":\"$now\",\"attributes\":[")
+                let list = labels(s, key)
+                for i in 0..list.len() {
+                    let (label, value) = list[i]
+                    if i > 0 { out.push_byte(',') }
+                    out.push_str("{\"key\":\"$label\",\"value\":")
+                    if label == "http.response.status_code" { out.push_str("{\"intValue\":\"$value\"}}") } else { out.push_str("{\"stringValue\":"); tape.push_string(mut out, value); out.push_str("}}") }
+                }
+                if timed {
+                    out.push_str("],\"count\":\"${x.count}\",\"sum\":${seconds(x.sum_ns)},\"bucketCounts\":[")
+                    for i in 0..15 { if i > 0 { out.push_byte(',') }; out.push_str("\"${x.buckets[i]}\"") }
+                    out.push_str("],\"explicitBounds\":[")
+                    for i in 0..14 { if i > 0 { out.push_byte(',') }; out.push_str(BOUNDS[i]) }
+                    out.push_str("]}")
+                } else { out.push_str("],\"asInt\":\"${x.count}\"}") }
+            }
+            out.push_str("]}}")
+        }
+    }
+    if s.upstream.http_cache > 0 { out.push_str(",{\"name\":\"cache.hit_rate\",\"unit\":\"1\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"$now\",\"asDouble\":${t.rate()}}]}}") }
+}
+
+test "metrics add up" {
+    let (a, all) = (Tally.new(), Tally.new())
+    a.add(NONE, 200, 3_000_000)
+    a.add(NONE, 200, 20_000_000)
+    a.add(NONE, 500, 99_000_000_000)
+    a.pour(mut all)
+    a.add(NONE, 200, -5)
+    a.pour(mut all)
+    assert a.series.is_empty()
+    provide { std.sys.SystemEnv } {
+    let s = schema.load([schema.File { name: "t", text: "schema @server(port: 1) { query: Query } type Query { a: Int @expr(body: 1) }" }])?
+    let out = std.bytes.Bytes.new()
+    all.prometheus(s, "x\"y", mut out)
+    let text = out.to_str() ?? ""
+    for line in [
+        "target_info{service_name=\"x\\\"y\"} 1", "http_server_request_count_total{http_request_method=\"POST\",http_route=\"/graphql\",http_response_status_code=\"200\"} 3",
+        "http_response_status_code=\"200\",le=\"0.005\"} 2", "http_response_status_code=\"200\",le=\"0.025\"} 3", "http_response_status_code=\"500\",le=\"10\"} 0", "http_response_status_code=\"500\",le=\"+Inf\"} 1",
+        "http_server_request_duration_seconds_sum{http_request_method=\"POST\",http_route=\"/graphql\",http_response_status_code=\"200\"} 0.023000000",
+    ] { assert text.contains(line) }
+    let json = std.bytes.Bytes.new()
+    json.push_byte('[')
+    all.otlp(s, 1, 2, mut json)
+    json.push_byte(']')
+    let d = tape.Doc.parse(std.bytes.Bytes.into_vec(move json))?
+    let .Some(second) = d.at(0, 1) else { assert false; return }
+    assert d.path(second, ["histogram", "dataPoints"]) is .Some(_)
+    }
+}

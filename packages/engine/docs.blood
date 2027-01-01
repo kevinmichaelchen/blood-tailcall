@@ -8,7 +8,52 @@ priv struct DocSlot {
     many: Vec<u32> = [],
 }
 
-pub struct Docs { slots: Vec<DocSlot> = [], free: Vec<u32> = [] }
+/// A reply that `@cache` keeps.
+priv struct Kept { doc: u32, until: u64, size: u64 }
+
+/// What the requests of one event loop have in common: documents and kept replies.
+pub struct Docs {
+    slots: Vec<DocSlot> = [], free: Vec<u32> = [],
+    kept: Map<str, Kept> = Map.new(), kept_size: u64 = 0,
+    /// Milliseconds, set by the caller.
+    pub now: u64 = 0,
+    /// The JavaScript of the configuration: one engine, or none.
+    script: Vec<script.Engine> = [],
+}
+
+/// What the scripts wrote to the console since the last time.
+pub fn Docs.logs(mut d: Docs) -> Vec<str> {
+    if d.script.is_empty() { [] } else { d.script[0].take_logs() }
+}
+
+priv const MAX_KEPT: u64 = 67_108_864
+
+/// A kept reply, held once for the caller.
+fn Docs.recall(mut d: Docs, key: str) -> Option<u32> {
+    let found: Option<u32> = if d.kept.lookup(key) is .Some(k) { if k.until > d.now { .Some(k.doc) } else { .None } } else { .None }
+    if found is .Some(i) { d.hold(i) }
+    found
+}
+
+fn Docs.keep(mut d: Docs, key: str, doc: u32, ms: u64) {
+    let size = d.doc(doc).bytes.len() + d.doc(doc).nodes.len() * 16 + key.len()
+    if size > MAX_KEPT / 8 { return }
+    if d.kept_size + size > MAX_KEPT {
+        // What has expired goes first. If that is not enough, all of it goes.
+        d.forget(false)
+        if d.kept_size + size > MAX_KEPT { d.forget(true) }
+    }
+    if d.kept.remove(key) is .Some(old) { d.release(old.doc); d.kept_size -= old.size }
+    d.hold(doc)
+    d.kept_size += size
+    d.kept.insert(key.clone(), Kept { doc, until: d.now + ms, size })
+}
+
+priv fn Docs.forget(mut d: Docs, all: bool) {
+    let old: Vec<str> = []
+    for (key, k) in d.kept.entries() { if all || k.until <= d.now { old.push(key.clone()) } }
+    for key in old { if d.kept.remove(key) is .Some(k) { d.release(k.doc); d.kept_size -= k.size } }
+}
 
 /// A value: a node of a document.
 @derive(Copy, Eq)
@@ -39,7 +84,7 @@ fn Docs.add_many(mut d: Docs, i: u32, nodes: Vec<u32>) -> u32 {
 }
 @inline fn Docs.many(d: Docs, i: u32, at: u32) -> u32 { d.slots[i.to_u64()].many[at.to_u64()] }
 
-/// Documents in use.
+/// Documents in use, without the ones that are only kept.
 pub fn Docs.live(d: Docs) -> u64 { d.slots.len() - d.free.len() }
 
 priv struct PlanSlot { plan: Plan, refs: u32 }

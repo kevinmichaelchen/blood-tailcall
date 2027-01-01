@@ -7,7 +7,7 @@
 // upstream that acts as an HTTP proxy, so the addresses in the configuration stay as they are.
 import { readdirSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-import { type Answer, type Mock, ask, freePort, gist, mockServer, pool, sorted, start } from "./lib";
+import { type Answer, type Mock, ask, freePort, gist, mockServer, pool, sorted, start, told, trusted } from "./lib";
 
 const args = process.argv.slice(2); const verbose = args.includes("-v");
 const [ours, tailcall, source, ...only] = args.filter((a) => a !== "-v");
@@ -68,18 +68,22 @@ async function run(file: string): Promise<Row[]> {
   const mocks: Mock[] = (yaml("mock") ?? []).map((m: any) => {
     const r = m.response ?? {};
     const reply = r.textBody !== undefined ? String(r.textBody) : r.body === undefined ? "" : typeof r.body === "string" ? JSON.stringify(r.body) : JSON.stringify(r.body);
-    return { method: m.request.method ?? "GET", url: m.request.url, headers: m.request.headers, body: m.request.body ?? m.request.textBody, status: r.status ?? 200, replyHeaders: r.headers, reply, delay: m.delay };
+    return { method: m.request.method ?? "GET", url: m.request.url, headers: m.request.headers, body: m.request.body ?? m.request.textBody, status: r.status ?? 200, replyHeaders: r.headers, reply, delay: m.delay, bytes: r.fileBody ? readFileSync(join(source!, "tailcall-fixtures/fixtures", r.fileBody)) : undefined };
   });
   const env = Object.fromEntries(Object.entries(yaml("env") ?? {}).map(([k, v]) => [k, String(v)]));
   const logs: string[][] = [[], []], servers: any[] = [], ms: any[] = [];
   try {
+    const config = yaml("config");
+    // The services of a linked server are asked for before any proxy is known, so the link goes to the mock itself.
+    const asked = (config?.links ?? []).find((l: any) => l.type === "Grpc")?.src;
     for (const [i, exe] of [ours!, tailcall!].entries()) {
-      const mock = await mockServer(mocks, logs[i]!); ms.push(mock);
+      const mock = await mockServer(mocks, logs[i]!, asked && new URL(asked).host); ms.push(mock);
+      const mine = asked ? { ...config, links: config.links.map((l: any) => l.src === asked ? { ...l, src: `http://127.0.0.1:${mock.port}` } : l) } : config;
       const port = await freePort();
       const files: Record<string, string> = {};
       for (const b of blocks) if (b.tag === "file") files[b.name] = b.text;
-      schemas.forEach((b, k) => { files[`main${k}.graphql`] = k === 0 ? configure(b.text, yaml("config"), port, mock.port) : b.text; });
-      servers.push(await start(exe, files, schemas.map((_, k) => `main${k}.graphql`), env, port));
+      schemas.forEach((b, k) => { files[`main${k}.graphql`] = k === 0 ? configure(b.text, mine, port, mock.port) : b.text; });
+      servers.push(await start(exe, files, schemas.map((_, k) => `main${k}.graphql`), i === 0 && mocks.some((m) => m.url.startsWith("https:")) ? { ...env, SSL_CERT_FILE: trusted() } : env, port));
     }
     const [a, b] = servers;
     const why = (s: string) => s.split("\n").filter((l) => l.includes("•") || l.includes("ERROR")).slice(0, 4).map((l) => l.trim()).join(" | ");
@@ -98,6 +102,8 @@ async function run(file: string): Promise<Row[]> {
       const snap = join(snaps, `${file}_${i}.snap`);
       const want: Answer | undefined = existsSync(snap) ? JSON.parse(readFileSync(snap, "utf8").split(/^---$/m).slice(2).join("---")) : undefined;
       const g = gist(mine), inBinary = theirs && gist(theirs) === g, inSnap = want && gist(want) === g;
+      const others = told(mine) === told(want ?? theirs) || (theirs && told(mine) === told(theirs)) ? "" : `\n    headers ours ${told(mine)}\n    test ${told(want)}\n    1.6.14 ${told(theirs)}`;
+      if (others && (inBinary || inSnap)) { rows.push({ name: `${name} #${i}`, kind: "OTHER HEADERS", detail: others }); continue; }
       const kind = inBinary && (inSnap || !want) ? "same" : inSnap ? "same as the test, unlike 1.6.14" : inBinary ? "same as 1.6.14, unlike the test" : explain(mine, theirs, want);
       rows.push({ name: `${name} #${i}`, kind, detail: kind === "same" ? "" : `\n    query  ${JSON.stringify(t.body)?.slice(0, 200)}\n    ours   ${JSON.stringify(mine.body)?.slice(0, 400)}\n    1.6.14 ${theirs ? JSON.stringify(theirs.body)?.slice(0, 400) : why(b)}\n    test   ${JSON.stringify(sorted(want?.body ?? null)).slice(0, 400)}\n    calls  ${logs[0]!.join(" ; ").slice(0, 300)}\n    theirs ${logs[1]!.join(" ; ").slice(0, 300)}` });
     }

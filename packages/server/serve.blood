@@ -5,14 +5,25 @@ pub struct Trouble { pub why: str }
 
 priv const NAMES_AGE_S: i64 = 30
 
+/// Finds what the schema alone cannot tell: unusable keys and passwords, and broken scripts.
+pub fn examine(s: schema.Schema) needs { std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let _ = login.Checker.new(s.providers) catch { login.Bad { why } => fail Trouble { why } }
+    let _ = engine.scripts(s, wall_ms(), 1) catch { script.Failed { why } => fail Trouble { why } }
+}
+
+priv fn wall_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_f64() }
+
 /// Serves until the process ends.
-pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
+pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, tls.Tls } fails { Trouble } {
+    examine(s)?
     let name = if s.server.hostname == "localhost" { "127.0.0.1" } else { s.server.hostname.clone() }
     let addr = std.sys.SocketAddr.parse_ip(name, s.server.port) catch { _ => fail Trouble { why: "'${s.server.hostname}' is not an address to listen on" } }
+    let store = trusted(s)?
     let listener = match move (try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })) {
         .Ok(fd) => fd,
         .Err(_) => fail Trouble { why: "could not listen on ${s.server.hostname}:${s.server.port}. Is the port in use?" },
     }
+    let roots: Option<std.sync.Shared<tls.TrustStore>> = if move store is .Some(x) { .Some(std.sync.Shared.new(x)) } else { .None }
     let port = std.sys.Net.local_port(listener) catch { _ => s.server.port }
     let count = if s.server.workers > 0 { std.num.min(s.server.workers, 256) } else { std.num.max(std.tasks.Tasks.width(), 1) }
 
@@ -26,6 +37,7 @@ pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.s
     let flights: std.sync.Mutex<Map<str, Vec<Place>>> = std.sync.Mutex.new(Map.new())
     // How many spans were lost since exports last worked.
     let losing = std.sync.Atomic.new(0u64)
+    let counts = std.sync.Mutex.new(Tally.new())
     let load = std.Vec.zeroed_atomic_u64(count)
     let wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
     let polls = std.sync.Channel.unbounded<(u64, std.sys.Poller)>()
@@ -44,7 +56,7 @@ pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.s
             let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
             jobs.push(fork { keep_names(s, table, version) })
             for _ in 0..count {
-                jobs.push(fork { if (try polls.recv()) is .Ok((me, poll)) { run_loop(s, limits, me, inbox[me], load[me], table, version, flights, mail, wake, losing, poll) } })
+                jobs.push(fork { if (try polls.recv()) is .Ok((me, poll)) { run_loop(s, limits, me, inbox[me], load[me], table, version, flights, mail, wake, losing, counts, roots, poll) } })
             }
             accept_all(listener, limits, inbox, load, wake)
             for j in move jobs { j.join_ok() }
@@ -55,9 +67,19 @@ pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.s
     std.Vec.drain_with<std.sync.Channel<Parcel>>(move mail, |move c: std.sync.Channel<Parcel>| { std.sync.Channel.release(move c) })
     let _ = std.sync.Mutex.into_inner(move table)
     let _ = std.sync.Mutex.into_inner(move flights)
+    let _ = std.sync.Mutex.into_inner(move counts)
     std.sync.Channel.release(move polls)
+    if move roots is .Some(x) { std.sync.Shared.release(move x) }
     std.sys.Net.close_quiet(move listener)
     if !good { fail Trouble { why: "the system refused to open an event queue" } }
+}
+
+/// The certificates that secure connections may rest on. Read once, and only if they are needed.
+priv fn trusted(s: schema.Schema) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } fails { Trouble } {
+    if s.hosts.find_index({ h => h.tls }) is .None { return .None }
+    let store = tls.TrustStore.system() catch { _ => fail Trouble { why: "the certificates to trust could not be read" } }
+    if store.len() == 0 { fail Trouble { why: "there are no certificates to trust. Set SSL_CERT_FILE to a file with them" } }
+    .Some(store)
 }
 
 priv fn look_up(s: schema.Schema, old: Vec<Vec<std.sys.SocketAddr>>) -> Vec<Vec<std.sys.SocketAddr>> needs { std.sys.Dns } {
@@ -113,27 +135,35 @@ priv fn accept_all(listener: std.os.Fd, limits: Limits, inbox: Vec<std.sync.Chan
     }
 }
 
-priv fn run_loop(s: schema.Schema, limits: Limits, me: u64, inbox: std.sync.Channel<i32>, load: std.sync.Atomic<u64>, shared: std.sync.Mutex<Vec<Vec<std.sys.SocketAddr>>>, version: std.sync.Atomic<u64>, flights: std.sync.Mutex<Map<str, Vec<Place>>>, mail: Vec<std.sync.Channel<Parcel>>, wake: Vec<std.sys.Waker>, losing: std.sync.Atomic<u64>, move poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv fn run_loop(s: schema.Schema, limits: Limits, me: u64, inbox: std.sync.Channel<i32>, load: std.sync.Atomic<u64>, shared: std.sync.Mutex<Vec<Vec<std.sys.SocketAddr>>>, version: std.sync.Atomic<u64>, flights: std.sync.Mutex<Map<str, Vec<Place>>>, mail: Vec<std.sync.Channel<Parcel>>, wake: Vec<std.sys.Waker>, losing: std.sync.Atomic<u64>, table: std.sync.Mutex<Tally>, roots: Option<std.sync.Shared<tls.TrustStore>>, move poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, tls.Tls } {
     let hosts: Vec<Host> = []
+    let checker = login.Checker.new(s.providers) catch { _ => login.Checker.none() }
     for _ in s.hosts { hosts.push(Host { queue: std.VecDeque.new() }) }
+    let mine: Option<std.sync.Shared<tls.TrustStore>> = if roots is .Some(x) { .Some(std.sync.Shared.share(x)) } else { .None }
+    let js = engine.scripts(s, wall_ms(), seed(me)) catch { _ => [] }
+    let exports = if s.telemetry is .Some(t) { !(t.export is .Prometheus { .. }) } else { false }
+    let scrape = ""
+    if s.telemetry is .Some(t) { if t.export is .Prometheus { path } { scrape = path.clone() } }
     let r = Reactor {
-        poll, engine: engine.Engine.new(s, limits.engine, limits.query), limits: limits.clone(), sharing: Map.new(), flying: Map.new(), hosts,
-        finished: std.VecDeque.new(), wanted: wanted_headers(s), scratch: std.bytes.Bytes.new(),
-        ids: std.rand.seeded(seed(me)), export: s.telemetry is .Some(_), spans: std.bytes.Bytes.new(),
+        scrape, poll, engine: engine.Engine.new(s, limits.engine, limits.query, move js), limits: limits.clone(), sharing: Map.new(), flying: Map.new(), hosts,
+        finished: std.VecDeque.new(), wanted: wanted_headers(s), checker, kept: Map.new(), curious: s.server.cache_control || s.server.set_cookies || !s.server.experimental.is_empty() || s.upstream.http_cache > 0, scratch: std.bytes.Bytes.new(),
+        ids: std.rand.seeded(seed(me)), export: exports, measure: s.telemetry is .Some(_), spans: std.bytes.Bytes.new(), logs: std.bytes.Bytes.new(), tally: Tally.new(), watched: Map.new(), since: std.sys.Clock.wall().ns,
+        secure: std.SlotMap.new<tls.Conn>(), roots: mine, raw_in: std.bytes.Bytes.new(),
     }
     let seen: u64 = 0
     let swept: u64 = 0
+    let poured: u64 = 0
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     while true {
         // Deadlines only need checking while something is open.
-        let busy = r.clients.len() > r.free_clients.len() || r.ups.len() > r.free_ups.len() || r.span_count > 0
+        let busy = r.clients.len() > r.free_clients.len() || r.ups.len() > r.free_ups.len() || r.span_count > 0 || r.log_count > 0 || r.tally.dirty || (r.export && me == 0)
         let _ = std.sys.Poll.wait(mut r.poll, mut events, if busy { .Some(200_000_000) } else { .None }) catch { _ => 0 }
         r.tick()
         let latest = version.load(.Acquire)
         if latest != seen {
             seen = latest
-            let table: Vec<Vec<std.sys.SocketAddr>> = shared.with { mut t => t.clone() }
-            for i in 0..table.len() { r.hosts[i].addrs = table[i].clone(); r.hosts[i].good = 0 }
+            let fresh: Vec<Vec<std.sys.SocketAddr>> = shared.with { mut t => t.clone() }
+            for i in 0..fresh.len() { r.hosts[i].addrs = fresh[i].clone(); r.hosts[i].good = 0 }
         }
         while true {
             let raw: i32 = match inbox.try_recv() { .Ok(raw) => raw, .Err(_) => break }
@@ -148,9 +178,21 @@ priv fn run_loop(s: schema.Schema, limits: Limits, me: u64, inbox: std.sync.Chan
         }
         if r.now >= swept + 200 { swept = r.now; r.sweep(s); r.settle(s) }
         r.trade(s, me.to_u32(), flights, mail, wake)
-        if r.export { r.export_spans(s); if r.lost > 0 || r.sent > 0 { r.report(losing) } }
+        if r.tally.dirty && (r.now >= poured + 100 || !(s.telemetry is .Some(_))) { poured = r.now; table.with { mut all => r.tally.pour(mut all) } }
+        while !r.scraping.is_empty() {
+            let who = r.scraping.pop() catch { _ => break }
+            let out = std.bytes.Bytes.new()
+            let service = if s.telemetry is .Some(t) { t.service.clone() } else { "" }
+            table.with { mut all => { r.tally.pour(mut all); all.prometheus(s, service, mut out) } }
+            if r.clients[who.client.to_u64()].gen == who.gen { r.respond(s, who.client, 200, "text/plain; version=0.0.4; charset=utf-8", out); r.settle(s) }
+        }
+        if r.export { r.export_all(s, me, table); if r.lost > 0 || r.sent > 0 { r.report(losing) } }
+        for line in r.engine.docs.logs() { std.sys.Stdio.write_out("$line\n") catch { _ => () }; r.note(.Info, line, Trace {}) }
         if r.closed > 0 { let _ = load.fetch_sub(r.closed, .Relaxed); r.closed = 0 }
     }
+    let Reactor { secure, roots: last, .. } = move r
+    std.Vec.drain_with<tls.Conn>(std.SlotMap.into_values<tls.Conn>(move secure), |move c: tls.Conn| { tls.Tls.close(move c) })
+    if move last is .Some(x) { std.sync.Shared.release(move x) }
 }
 
 /// Trace ids must differ between loops and between servers. They are not secrets.
@@ -173,6 +215,9 @@ priv fn wanted_headers(s: schema.Schema) -> Vec<str> {
         if h.body is .Some(b) { note(b, mut out) }
     }
     for t in s.exprs { note(t, mut out) }
+    for g in s.graphqls { for a in g.args { note(a.value, mut out) } }
+    for g in s.grpcs { if g.body is .Some(b) { note(b, mut out) } }
+    if !s.guards.is_empty() && !out.contains("authorization") { out.push("authorization") }
     out
 }
 

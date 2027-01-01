@@ -1,0 +1,374 @@
+/// Connections to upstreams that need more than plain HTTP/1.1: TLS, HTTP/2, and a tunnel through a
+/// proxy. Bytes go through here on their way between the socket and the request. The rest of
+/// the server sees the same replies as from a plain connection.
+///
+/// Every connection carries one request at a time, HTTP/2 too.
+namespace server
+
+/// What comes first on a fresh connection.
+@derive(Copy, Eq)
+enum Phase { Tunnel, Shake, Open }
+
+/// How a gRPC reply ended.
+struct RpcEnd { code: u32, message: str, details: str, packed: bool }
+
+priv const MAX_TUNNEL_HEAD: u64 = 65_536
+
+fn wrapped(h: schema.Host) -> bool { h.tls || h.h2 }
+
+/// The authority of an address, split into name and port.
+priv fn split_host(h: schema.Host) -> (str, str) {
+    let bracket = h.authority.find("]") ?? 0
+    let colon = h.authority.find_from(":", bracket) ?? h.authority.len()
+    let name = h.authority[0..colon].clone()
+    let port = if colon < h.authority.len() { h.authority[colon + 1..h.authority.len()].clone() } else if h.tls { "443" } else { "80" }
+    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
+    (name, port)
+}
+
+/// Starts to use a connection for its request.
+fn Reactor.start(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let host = s.hosts[r.ups[k].host.to_u64()]
+    if !wrapped(host) { r.ups[k].state = .Busy; r.send(s, u); return }
+    r.ups[k].wrapped = true
+    if r.ups[k].reused { r.ups[k].state = .Busy; r.compose(s, u); return }
+    r.ups[k].state = .Opening
+    if host.proxied {
+        let (name, port) = split_host(host)
+        let to = if name.contains(":") { "[$name]:$port" } else { "$name:$port" }
+        r.ups[k].phase = .Tunnel
+        r.ups[k].out.push_str("CONNECT $to HTTP/1.1\r\nhost: $to\r\n\r\n")
+        r.send(s, u)
+        return
+    }
+    r.hello(s, u)
+}
+
+/// The tunnel, if any, stands.
+priv fn Reactor.hello(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let host = s.hosts[r.ups[k].host.to_u64()]
+    if !host.tls { r.ready(s, u); return }
+    r.ups[k].phase = .Shake
+    let (name, _) = split_host(host)
+    let why = ""
+    let made: Option<u64> = .None
+    if r.roots is .Some(roots) {
+        // AWS-LC takes its random numbers from the system and ignores this seed.
+        let seed: [u8; 32] = [0; 32]
+        let alpn: Vec<str> = [if host.h2 { "h2" } else { "http/1.1" }]
+        made = try {
+            let to = tls.ServerName.parse(name)?
+            let c = tls.Tls.open_client(to, roots, alpn, [], seed, std.sys.Clock.wall())?
+            .Some(r.secure.insert(move c).raw())
+        } catch { _ => .None }
+        if made is .None { why = "'$name' cannot be used for a secure connection." }
+    } else { why = "The certificates to trust could not be read." }
+    if why != "" { r.hopeless(s, u, why); return }
+    r.ups[k].tls = made
+    r.shake(s, u)
+}
+
+priv fn Reactor.shake(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let .Some(key) = r.key_of(k) else { return }
+    let rx = std.mem.replace(mut r.ups[k].wire, [])
+    let tx: Vec<u8> = []
+    let why = ""
+    let chosen: Option<Option<str>> = .None
+    if r.secure.get_view(key) is .Some(c) {
+        match (try tls.Tls.step(c, mut rx, mut tx)) {
+            .Ok(step) => match step { .Established { peer } => chosen = .Some(peer.alpn.clone()), _ => () },
+            .Err(e) => why = tls_trouble(e),
+        }
+    }
+    r.ups[k].wire = rx
+    r.ups[k].out.push_bytes(tx)
+    if why != "" { r.hopeless(s, u, why); return }
+    let .Some(alpn) = chosen else { r.send(s, u); return }
+    if s.hosts[r.ups[k].host.to_u64()].h2 && !(alpn is .Some("h2")) { r.hopeless(s, u, "The upstream does not speak HTTP/2."); return }
+    r.ready(s, u)
+}
+
+priv fn tls_trouble(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => "The certificate of the upstream is not trusted ($fault).",
+        // handshake_failure and protocol_version: what a server without TLS 1.3 answers.
+        .Alert { code: 40 | 70, .. } => "The upstream refused the secure connection. It must support TLS 1.3.",
+        .Alert { code, .. } => "The upstream refused the secure connection (TLS alert $code).",
+        _ => "No secure connection to the upstream could be made. It must support TLS 1.3.",
+    }
+}
+
+priv fn Reactor.key_of(r: Reactor, k: u64) -> Option<std.SlotMap.Key<tls.Conn>> {
+    let .Some(id) = r.ups[k].tls else { return .None }
+    std.SlotMap.Key.from_raw<tls.Conn>(id)
+}
+
+/// Requests can flow now.
+priv fn Reactor.ready(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    r.ups[k].phase = .Open
+    r.ups[k].state = .Busy
+    if s.hosts[r.ups[k].host.to_u64()].h2 {
+        let out = std.bytes.Bytes.new()
+        r.ups[k].h2 = .Some(http.H2Conn.open(.Client, http.H2Config { max_body: r.limits.reply, max_buffered: r.limits.reply + 1_048_576, initial_stream_window: 1_048_576, connection_window: 2_097_152 }, mut out))
+        if !r.seal(k, out.view_of()) { r.broken(s, u, "The secure connection failed.", false); return }
+    }
+    r.compose(s, u)
+}
+
+/// Writes the request in the form that the connection needs, and sends it.
+priv fn Reactor.compose(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let f = r.ups[k].fetch.to_u64()
+    let out = std.bytes.Bytes.new()
+    if std.mem.replace(mut r.ups[k].h2, .None) is .Some(conn) {
+        let host = s.hosts[r.ups[k].host.to_u64()]
+        let message = h2_request(r.fetches[f].tx.view_of(), host)
+        let id: u32 = conn.request(move message, mut out) catch { _ => 0 }
+        r.ups[k].h2 = .Some(conn)
+        r.ups[k].stream = id
+        if id == 0 { r.broken(s, u, "The upstream refused the request.", true); return }
+    } else { out.push_bytes(r.fetches[f].tx.view_of()) }
+    if !r.seal(k, out.view_of()) { r.broken(s, u, "The secure connection failed.", false); return }
+    r.send(s, u)
+}
+
+/// Queues bytes for the other side, encrypted if the connection is.
+priv fn Reactor.seal(mut r: Reactor, k: u64, plain: [u8]) -> bool needs { tls.Tls } {
+    if plain.len() == 0 { return true }
+    if r.ups[k].tls is .None { r.ups[k].out.push_bytes(plain); return true }
+    let .Some(key) = r.key_of(k) else { return false }
+    let tx: Vec<u8> = []
+    let good = false
+    if r.secure.get_view(key) is .Some(c) { good = (try tls.Tls.seal(c, plain, mut tx)) is .Ok(_) }
+    r.ups[k].out.push_bytes(tx)
+    good
+}
+
+/// Releases what belongs to the secure connection. Nothing more is sent on it.
+fn Reactor.unwrap_up(mut r: Reactor, k: u64) needs { tls.Tls } {
+    let .Some(key) = r.key_of(k) else { return }
+    if r.secure.remove(key) is .Some(c) { tls.Tls.close(move c) }
+    r.ups[k].tls = .None
+}
+
+/// Sends what is queued. Gives false if the connection is gone.
+fn Reactor.drain(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    while r.ups[k].sent < r.ups[k].out.len() {
+        match give(r.ups[k].raw, r.ups[k].out, r.ups[k].sent) {
+            .Some(n) => r.ups[k].sent += n,
+            .Later => return,
+            _ => { r.broken(s, u, "The upstream closed the connection.", false); return }
+        }
+    }
+    r.ups[k].sent = 0
+    if r.ups[k].out.cap() > 262_144 { r.ups[k].out = std.bytes.Bytes.new() } else { r.ups[k].out.clear() }
+}
+
+fn Reactor.receive_wrapped(mut r: Reactor, s: schema.Schema, u: u32, hangup: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let gen = r.ups[k].gen
+    while true {
+        let rx = std.mem.replace(mut r.raw_in, std.bytes.Bytes.new())
+        rx.clear()
+        let got = take(r.ups[k].raw, mut rx, CHUNK)
+        r.ups[k].wire.push_bytes(rx.view_of())
+        r.raw_in = rx
+        match got {
+            .Later => return,
+            // Without a farewell nobody can tell whether the reply is complete.
+            .End => { r.broken(s, u, "The upstream closed the connection.", false); return }
+            .Broken => { r.broken(s, u, "The upstream closed the connection.", false); return }
+            .Some(n) => {
+                r.arrived(s, u)
+                if r.ups[k].gen != gen || (n < CHUNK && !hangup) { return }
+            }
+        }
+    }
+}
+
+/// Works through what has come in, phase by phase.
+priv fn Reactor.arrived(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let gen = r.ups[k].gen
+    if r.ups[k].phase is .Tunnel {
+        let scan: u64 = 0
+        let end: u64 = http.scan_head(r.ups[k].wire, mut scan) catch { _ => 0 }
+        if end == 0 {
+            if r.ups[k].wire.len() > MAX_TUNNEL_HEAD { r.hopeless(s, u, "The proxy did not open a tunnel.") }
+            return
+        }
+        let head: Option<http.ReplyHeadSpan> = try { .Some(http.parse_reply_head_span(r.ups[k].wire, true)?) } catch { _ => .None }
+        let good = if head is .Some(h) { h.status >= 200 && h.status < 300 } else { false }
+        if !good { r.hopeless(s, u, "The proxy did not open a tunnel."); return }
+        r.ups[k].wire.drop_front(std.num.min(end, r.ups[k].wire.len()))
+        r.hello(s, u)
+        if r.ups[k].gen != gen { return }
+    }
+    if r.ups[k].phase is .Shake && !r.ups[k].wire.is_empty() {
+        r.shake(s, u)
+        if r.ups[k].gen != gen { return }
+    }
+    if !(r.ups[k].phase is .Open) { return }
+    if r.ups[k].tls is .None {
+        let rx = std.mem.replace(mut r.ups[k].wire, [])
+        r.plain(s, u, move rx, false)
+        return
+    }
+    while !r.ups[k].wire.is_empty() {
+        let .Some(key) = r.key_of(k) else { return }
+        let rx = std.mem.replace(mut r.ups[k].wire, [])
+        let text: Vec<u8> = []
+        let tx: Vec<u8> = []
+        let more = true
+        let ended = false
+        let bad = true
+        if r.secure.get_view(key) is .Some(c) {
+            // A record holds 16 KiB. Everything that is complete goes on in one piece.
+            bad = false
+            while more {
+                match (try tls.Tls.open_record(c, mut rx, mut text, mut tx)) {
+                    .Ok(o) => match o { .NeedMore => more = false, .PeerClosed => { more = false; ended = true }, _ => () },
+                    .Err(_) => { bad = true; more = false }
+                }
+            }
+        }
+        r.ups[k].wire = rx
+        r.ups[k].out.push_bytes(tx)
+        if bad { r.broken(s, u, "The secure connection failed.", false); return }
+        r.plain(s, u, move text, ended)
+        return
+    }
+}
+
+/// Takes decrypted bytes. `ended` means that the upstream said that nothing follows.
+priv fn Reactor.plain(mut r: Reactor, s: schema.Schema, u: u32, move text: Vec<u8>, ended: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let gen = r.ups[k].gen
+    if r.ups[k].h2 is .Some(_) { r.frames(s, u, text) }
+    else if !text.is_empty() {
+        // Nothing is expected on an idle connection.
+        if !(r.ups[k].state is .Busy) { r.drop_up(u); return }
+        r.ups[k].rx.push_bytes(text)
+        r.progress(s, u)
+    }
+    if r.ups[k].gen != gen { return }
+    if ended { if r.ups[k].state is .Busy { r.reply_ended(s, u) } else { r.drop_up(u) }; return }
+    r.drain(s, u)
+}
+
+priv fn Reactor.frames(mut r: Reactor, s: schema.Schema, u: u32, text: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let .Some(conn) = std.mem.replace(mut r.ups[k].h2, .None) else { return }
+    r.ups[k].rx.push_bytes(text)
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let whole: Option<http.H2Message> = .None
+    let why = ""
+    let safe = false
+    while why == "" {
+        let got: Option<http.H2Event> = conn.receive(r.ups[k].rx.view_of(), mut at, mut out) catch {
+            http.H2Error { stream, code } => {
+                let number = code.to_u32()
+                why = if stream != 0 { "The upstream gave up on the request (HTTP/2 code $number)." } else { "The upstream reply is not valid HTTP/2 (code $number)." }
+                .None
+            }
+        }
+        let .Some(e) = move got else { break }
+        match move e {
+            .Message { stream, message } => if stream == r.ups[k].stream && stream != 0 { whole = .Some(message) },
+            .Reset { stream, code } => if stream == r.ups[k].stream && stream != 0 { why = "The upstream gave up on the request (HTTP/2 code $code)."; safe = code == 7 },
+            .GoAway { last, .. } => if r.ups[k].stream > last && whole is .None { why = "The upstream closed the connection."; safe = true },
+            .Informational { .. } => (),
+        }
+    }
+    let goes = conn.draining()
+    r.ups[k].h2 = .Some(conn)
+    r.ups[k].rx.consume(std.num.min(at, r.ups[k].rx.len()))
+    if !r.seal(k, out.view_of()) && why == "" { why = "The secure connection failed." }
+    if move whole is .Some(m) {
+        if r.ups[k].state is .Busy { r.h2_replied(s, u, move m, why == "" && !goes) }
+        return
+    }
+    if why != "" { r.broken(s, u, why, safe) }
+    else if goes && !(r.ups[k].state is .Busy) { r.drop_up(u) }
+}
+
+priv fn Reactor.h2_replied(mut r: Reactor, s: schema.Schema, u: u32, move m: http.H2Message, clean: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let status: u16 = 0
+    let lines: Vec<u8> = []
+    for h in m.headers {
+        if h.named(":status") { status = std.num.min(std.num.parse_u64(std.text.from_utf8_lossy(h.value)) ?? 0, 999).to_u16(); continue }
+        lines.push_bytes(h.name)
+        lines.push(':')
+        lines.push_bytes(h.value)
+        lines.push('\n')
+    }
+    let extra = if r.curious { read_extra(lines, s, s.upstream.http_cache > 0) } else { Extra {} }
+    let packed = false
+    for h in m.headers { if h.named("grpc-encoding") && std.text.from_utf8_lossy(h.value) != "identity" { packed = true } }
+    // A call without a message has everything in its headers.
+    let end = rpc_end(m.trailers, packed)
+    if end is .None { end = rpc_end(m.headers, packed) }
+    extra.rpc = end
+    let http.H2Message { body, .. } = move m
+    r.ups[k].keep = clean
+    r.ups[k].stream = 0
+    r.finish_reply(s, u, status, move body, extra, true)
+}
+
+priv fn rpc_end(fields: Vec<http.H2Field>, packed: bool) -> Option<RpcEnd> {
+    let code: Option<u64> = .None
+    let message = ""
+    let details = ""
+    for h in fields {
+        if h.named("grpc-status") { code = .Some(std.num.parse_u64(std.text.from_utf8_lossy(h.value)) ?? 2) }
+        if h.named("grpc-message") { std.enc.push_percent_decode_lossy(mut message, std.text.from_utf8_lossy(h.value)) }
+        if h.named("grpc-status-details-bin") { details = std.text.from_utf8_lossy(h.value) }
+    }
+    let .Some(n) = code else { return .None }
+    .Some(RpcEnd { code: std.num.min(n, 999).to_u32(), message, details, packed })
+}
+
+/// Turns a request in the form of HTTP/1.1, which was written here, into one for HTTP/2.
+priv fn h2_request(tx: [u8], host: schema.Host) -> http.H2Message {
+    let at: u64 = 0
+    let end = line_end(tx, 0)
+    let first = std.text.from_utf8_lossy(tx[0..end])
+    let parts: Vec<str> = []
+    for p in first.split(" ") { parts.push(p.clone()) }
+    let headers: Vec<http.H2Field> = []
+    headers.push(field(":method", if parts.len() > 0 { parts[0].clone() } else { "GET" }))
+    headers.push(field(":scheme", if host.tls { "https" } else { "http" }))
+    headers.push(field(":authority", host.authority))
+    headers.push(field(":path", if parts.len() > 1 { parts[1].clone() } else { "/" }))
+    at = std.num.min(end + 2, tx.len())
+    while at < tx.len() {
+        let stop = line_end(tx, at)
+        if stop == at { at = std.num.min(at + 2, tx.len()); break }
+        let colon = at
+        while colon < stop && tx[colon] != ':' { colon += 1 }
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(tx[at..colon]))
+        let from = colon
+        while from < stop && (tx[from] == ':' || tx[from] == ' ') { from += 1 }
+        if !(name == "host" || name == "connection" || name == "keep-alive" || name == "transfer-encoding" || name == "upgrade" || name == "proxy-connection") {
+            headers.push(http.H2Field.new(std.bytes.of_str(name), tx[from..stop]))
+        }
+        at = std.num.min(stop + 2, tx.len())
+    }
+    http.H2Message { headers, body: tx[at..tx.len()].to_vec() }
+}
+
+priv fn field(name: str, value: str) -> http.H2Field { http.H2Field.new(std.bytes.of_str(name), std.bytes.of_str(value)) }
+
+/// Where the line that starts at `at` ends, before its `\r\n`.
+priv fn line_end(tx: [u8], at: u64) -> u64 {
+    let i = at
+    while i < tx.len() && tx[i] != '\r' { i += 1 }
+    i
+}

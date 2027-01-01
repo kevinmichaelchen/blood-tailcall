@@ -50,7 +50,12 @@ priv fn pieces(s: str) -> Vec<Piece> {
 }
 
 /// What a template may refer to, for checking.
-struct Scope { parent: u32, args: Vec<Input> }
+struct Scope {
+    parent: u32,
+    args: Vec<Input>,
+    /// In `select` every name is looked up in the reply, which takes the place of the arguments.
+    select: bool = false,
+}
 
 fn Loader.template(mut l: Loader, s: str, how: How, scope: Scope, required: bool) -> Template needs { std.sys.Env } {
     let out = Template { segs: [] }
@@ -84,6 +89,7 @@ fn Loader.append(mut l: Loader, mut out: Template, s: str, how: How, scope: Scop
         match p {
             .Text(t) => push_lit(mut out, if fixed is .Quoted { json_escape(t) } else { t.clone() }),
             .Path(names) => {
+                if scope.select { out.segs.push(.Expr { of: .Args, path: names.clone(), how }); continue }
                 let root = names[0].clone()
                 let rest: Vec<str> = names.slice(1, names.len())
                 let now: Option<str> = .None
@@ -109,7 +115,7 @@ fn Loader.append(mut l: Loader, mut out: Template, s: str, how: How, scope: Scop
                     }
                     "value" => {
                         if rest.is_empty() { l.fault("expected a field name after 'value'"); continue }
-                        l.check_value(rest, scope.parent)
+                        l.check_value(rest, scope.parent, required)
                         out.segs.push(.Expr { of: .Value, path: rest, how })
                         continue
                     }
@@ -141,17 +147,19 @@ fn Loader.check_args(mut l: Loader, path: Vec<str>, scope: Scope, required: bool
     }
 }
 
-fn Loader.check_value(mut l: Loader, path: Vec<str>, parent: u32) {
+/// What an address needs has to be declared. Elsewhere an undeclared member is left out if it is missing.
+fn Loader.check_value(mut l: Loader, path: Vec<str>, parent: u32, required: bool) {
     let at = parent
     for name in path {
         let t = l.types[at.to_u64()]
         if t.kind is .Scalar && t.scalar is .Any { return }
-        let .Some(i) = t.field_at.lookup(name) else {
+        let .Some(ty) = t.members.lookup(name) else {
             if number(name) { continue }
+            if !required { return }
             l.fault("no value '${std.text.join(path, ".")}' found")
             return
         }
-        at = t.fields[i.to_u64()].ty.base
+        at = ty.base
     }
 }
 

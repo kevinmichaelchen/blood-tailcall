@@ -2,32 +2,48 @@
 namespace server
 
 /// Starts an upstream request, or joins an identical one that is on its way.
-fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoing) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoing) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let h = s.https[c.http.to_u64()]
+    let to = c.host ?? h.host
+    let method = c.method ?? h.method
     let job = j.to_u64()
     let trace = r.child(r.jobs[job].trace)
     let waiter = Waiter { job: j, gen: r.jobs[job].gen, call: c.id, trace: r.jobs[job].trace, since: trace.start }
-    let get = h.method == "GET" && c.body is .None
+    let get = method == "GET" && c.body is .None
     let key: Option<str> = .None
-    if h.dedupe && get {
+    let keep: Option<str> = .None
+    if get && s.upstream.http_cache > 0 {
         let id: Vec<u8> = []
-        id.push_u32_le(h.host)
+        id.push_u32_le(to)
         push_part(mut id, c.headers)
         push_part(mut id, c.target)
         push_part(mut id, r.jobs[job].baggage)
-        let name = std.Vec.into_str_lossy(move id)
+        let name = tape.name_of(move id)
+        let kept = r.recall(name)
+        if kept is .Some(_) { r.tally.hits += 1 } else { r.tally.misses += 1 }
+        if move kept is .Some(o) { r.finished.push_back(Finished { waiters: [waiter], outcome: o, http: c.http }); return }
+        keep = .Some(name)
+    }
+    // Two clients that ask the same may each get a cookie of their own.
+    if h.dedupe && get && !s.server.set_cookies {
+        let id: Vec<u8> = []
+        id.push_u32_le(to)
+        push_part(mut id, c.headers)
+        push_part(mut id, c.target)
+        push_part(mut id, r.jobs[job].baggage)
+        let name = tape.name_of(move id)
         if r.flying.lookup(name) is .Some(f) { r.fetches[f.to_u64()].waiters.push(waiter); return }
         key = .Some(name)
     }
     let f = r.new_fetch()
     let at = f.to_u64()
     if key is .Some(k) { r.flying.insert(k.clone(), f) }
-    let host = s.hosts[h.host.to_u64()]
+    let host = s.hosts[to.to_u64()]
     let tx = std.mem.replace(mut r.fetches[at].tx, std.bytes.Bytes.new())
     tx.clear()
-    tx.push_str(h.method)
+    tx.push_str(method)
     tx.push_byte(' ')
-    if host.proxied { tx.push_str("http://"); tx.push_str(host.authority) }
+    if host.proxied && !wrapped(host) { tx.push_str("http://"); tx.push_str(host.authority) }
     tx.push_bytes(c.target)
     tx.push_str(" HTTP/1.1\r\nhost: ")
     tx.push_str(host.authority)
@@ -42,14 +58,15 @@ fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoi
         tx.push_u64(b.len())
         tx.push_str("\r\n\r\n")
         tx.push_bytes(b)
-    } else if !get && h.method != "DELETE" && h.method != "OPTIONS" && h.method != "GET" { tx.push_str("content-length: 0\r\n\r\n") }
+    } else if !get && method != "DELETE" && method != "OPTIONS" && method != "GET" { tx.push_str("content-length: 0\r\n\r\n") }
     else { tx.push_str("\r\n") }
     r.fetches[at].tx = tx
     r.fetches[at].live = true
-    r.fetches[at].host = h.host
+    r.fetches[at].host = to
     r.fetches[at].get = get
     r.fetches[at].waiters = [waiter]
     r.fetches[at].key = key
+    r.fetches[at].keep = keep
     r.fetches[at].tries = 0
     r.fetches[at].retried = false
     r.fetches[at].conn = NONE
@@ -58,8 +75,8 @@ fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoi
     r.fetches[at].origin = Origin {}
     r.fetches[at].deadline = r.now + s.upstream.timeout_s * 1000
     if r.fetches[at].key is .Some(k) { r.asks.push(Ask { key: "u$k", op: false, slot: f, gen: r.fetches[at].gen }); return }
-    r.hosts[h.host.to_u64()].queue.push_back(f)
-    r.pump(s, h.host)
+    r.hosts[to.to_u64()].queue.push_back(f)
+    r.pump(s, to)
 }
 
 /// An empty place for an upstream request.
@@ -81,17 +98,16 @@ fn has_header(lines: [u8], name: str) -> bool {
 }
 
 /// Gives waiting requests a connection, as far as the limits allow.
-fn Reactor.pump(mut r: Reactor, s: schema.Schema, h: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.pump(mut r: Reactor, s: schema.Schema, h: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let at = h.to_u64()
     while !r.hosts[at].queue.is_empty() {
         if !r.hosts[at].idle.is_empty() {
             let u = r.hosts[at].idle.pop() ?? 0
             let .Some(f) = r.next_in_line(at) else { r.hosts[at].idle.push(u); return }
-            r.ups[u.to_u64()].state = .Busy
             r.ups[u.to_u64()].fetch = f
             r.ups[u.to_u64()].reused = true
             r.fetches[f.to_u64()].conn = u
-            r.send(s, u)
+            r.start(s, u)
             continue
         }
         if r.hosts[at].open >= r.limits.upstream { return }
@@ -109,43 +125,43 @@ priv fn Reactor.next_in_line(mut r: Reactor, host: u64) -> Option<u32> {
     .None
 }
 
-priv fn Reactor.connect(mut r: Reactor, s: schema.Schema, h: u32, f: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Reactor.connect(mut r: Reactor, s: schema.Schema, h: u32, f: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let at = h.to_u64()
     let n = r.hosts[at].addrs.len()
+    if r.fetches[f.to_u64()].tries == 0 { r.fetches[f.to_u64()].first = r.hosts[at].good }
     while r.fetches[f.to_u64()].tries < n {
-        let which = (r.hosts[at].good + r.fetches[f.to_u64()].tries) % n
+        let which = (r.fetches[f.to_u64()].first + r.fetches[f.to_u64()].tries) % n
         let .Some((raw, ready)) = dial(r.hosts[at].addrs[which]) else { r.fetches[f.to_u64()].tries += 1; continue }
         let u = r.ups.len().to_u32()
-        if !r.free_ups.is_empty() { u = r.free_ups.pop() ?? 0 } else { r.ups.push(Up { rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }) }
+        if !r.free_ups.is_empty() { u = r.free_ups.pop() ?? 0 } else { r.ups.push(Up { rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }) }
         let k = u.to_u64()
         r.ups[k].raw = raw
         r.ups[k].host = h
         r.ups[k].addr = which
         r.ups[k].fetch = f
         r.ups[k].reused = false
-        r.ups[k].state = if ready { .Busy } else { .Connecting }
+        r.ups[k].state = .Connecting
         r.ups[k].deadline = r.now + s.upstream.connect_timeout_s * 1000
         r.hosts[at].open += 1
         r.fetches[f.to_u64()].conn = u
         let token = up_token(u, r.ups[k].gen)
         let good = try std.sys.Poll.register(mut r.poll, raw, token, both())
         if good is .Err(_) { r.drop_up(u); r.fetches[f.to_u64()].conn = NONE; break }
-        if ready { r.send(s, u) }
+        if ready { r.start(s, u) }
         return
     }
     r.fail(s, f, if n == 0 { "The upstream address could not be found." } else { "The upstream could not be reached." })
 }
 
-fn Reactor.connected(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.connected(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let k = u.to_u64()
     if !dial_done(r.ups[k].raw) { r.refused(s, u); return }
     r.hosts[r.ups[k].host.to_u64()].good = r.ups[k].addr
-    r.ups[k].state = .Busy
-    r.send(s, u)
+    r.start(s, u)
 }
 
 /// A connection that could not be made. Tries the next address of the host.
-fn Reactor.refused(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.refused(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let f = r.ups[u.to_u64()].fetch
     let h = r.ups[u.to_u64()].host
     r.drop_up(u)
@@ -157,15 +173,16 @@ fn Reactor.refused(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net
     r.pump(s, h)
 }
 
-fn Reactor.drop_up(mut r: Reactor, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.drop_up(mut r: Reactor, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let k = u.to_u64()
     if r.ups[k].state is .Free { return }
     std.sys.Poll.deregister(mut r.poll, r.ups[k].raw) catch { _ => () }
     close(r.ups[k].raw)
+    r.unwrap_up(k)
     let h = r.ups[k].host.to_u64()
     r.hosts[h].open -= 1
     if r.ups[k].state is .Idle { r.hosts[h].idle.retain({ x => x != u }) }
-    r.ups[k] = Up { gen: r.ups[k].gen + 1, rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() }
+    r.ups[k] = Up { gen: r.ups[k].gen + 1, rx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
     r.free_ups.push(u)
 }
 
@@ -174,30 +191,33 @@ fn Reactor.settle_fetch(mut r: Reactor, s: schema.Schema, f: u32, move outcome: 
     let at = f.to_u64()
     if !r.fetches[at].live { return }
     let (status, why): (u16, str) = match outcome { .Reply { status, .. } => (status, ""), .Failed(why) => (0, why.clone()) }
-    let export = r.fetches[at].spans > 0
-    if export { r.exported(f, status, why) } else if r.export { r.ended_fetch(s, f, status, why) }
+    let export = !(r.fetches[at].signal is .None)
+    if export { r.exported(f, status, why) } else if r.measure { r.ended_fetch(s, f, status, why) }
     r.fetches[at].live = false
     r.fetches[at].gen += 1
     r.fetches[at].conn = NONE
+    if std.mem.replace(mut r.fetches[at].keep, .None) is .Some(name) {
+        if outcome is .Reply { status, body, extra } { r.keep(s, name, status, body, extra) }
+    }
     if std.mem.replace(mut r.fetches[at].key, .None) is .Some(k) {
         let _ = r.flying.remove(k)
         if std.mem.replace(mut r.fetches[at].owner, false) {
             let result = match outcome {
-                .Reply { status, body } => Result { status, body: body.clone(), why: "", trace: r.fetches[at].trace, errors: 0 },
-                .Failed(why) => Result { status: 0, body: [], why: why.clone(), trace: r.fetches[at].trace, errors: 0 },
+                .Reply { status, body, extra } => Result { status, body: body.clone(), extra: extra.clone(), why: "", trace: r.fetches[at].trace, errors: 0 },
+                .Failed(why) => Result { status: 0, body: [], extra: Extra {}, why: why.clone(), trace: r.fetches[at].trace, errors: 0 },
             }
             r.told.push(Told { key: "u$k", result })
         }
     }
     if r.fetches[at].tx.cap() > 1_048_576 { r.fetches[at].tx = std.bytes.Bytes.new() }
-    if !export { r.finished.push_back(Finished { waiters: std.mem.replace(mut r.fetches[at].waiters, []), outcome }) }
+    if !export { r.finished.push_back(Finished { waiters: std.mem.replace(mut r.fetches[at].waiters, []), outcome, http: r.fetches[at].http }) }
     r.free_fetches.push(f)
 }
 
 priv fn Reactor.fail(mut r: Reactor, s: schema.Schema, f: u32, why: str) needs { std.sys.Clock } { r.settle_fetch(s, f, .Failed { why: why.clone() }) }
 
 /// Gives up on a request, and on its connection, which may still be used by the upstream.
-fn Reactor.abandon(mut r: Reactor, s: schema.Schema, f: u32, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.abandon(mut r: Reactor, s: schema.Schema, f: u32, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let u = r.fetches[f.to_u64()].conn
     let h = r.fetches[f.to_u64()].host
     if u != NONE { r.drop_up(u) }
@@ -205,8 +225,18 @@ fn Reactor.abandon(mut r: Reactor, s: schema.Schema, f: u32, why: str) needs { s
     r.pump(s, h)
 }
 
-/// The connection failed in the middle of a request.
-priv fn Reactor.broken(mut r: Reactor, s: schema.Schema, u: u32, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// The connection cannot be used for a reason that another try would not change.
+fn Reactor.hopeless(mut r: Reactor, s: schema.Schema, u: u32, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let f = r.ups[u.to_u64()].fetch
+    let h = r.ups[u.to_u64()].host
+    r.drop_up(u)
+    if f != NONE { r.fail(s, f, why) }
+    r.pump(s, h)
+}
+
+/// The connection failed in the middle of a request. `safe` means that the upstream has not
+/// looked at the request, so it can be sent once more.
+fn Reactor.broken(mut r: Reactor, s: schema.Schema, u: u32, why: str, safe: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let k = u.to_u64()
     let f = r.ups[k].fetch
     let h = r.ups[k].host
@@ -216,7 +246,7 @@ priv fn Reactor.broken(mut r: Reactor, s: schema.Schema, u: u32, why: str) needs
     r.drop_up(u)
     if f != NONE {
         let at = f.to_u64()
-        if stale && r.fetches[at].get && !r.fetches[at].retried {
+        if ((stale && r.fetches[at].get) || safe) && !r.fetches[at].retried {
             r.fetches[at].retried = true
             r.fetches[at].conn = NONE
             r.hosts[h.to_u64()].queue.push_front(f)
@@ -225,23 +255,25 @@ priv fn Reactor.broken(mut r: Reactor, s: schema.Schema, u: u32, why: str) needs
     r.pump(s, h)
 }
 
-fn Reactor.send(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.send(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let k = u.to_u64()
+    if r.ups[k].wrapped { r.drain(s, u); return }
     if !(r.ups[k].state is .Busy) { return }
     let f = r.ups[k].fetch.to_u64()
     while r.ups[k].sent < r.fetches[f].tx.len() {
         match give(r.ups[k].raw, r.fetches[f].tx, r.ups[k].sent) {
             .Some(n) => r.ups[k].sent += n,
             .Later => return,
-            _ => { r.broken(s, u, "The upstream closed the connection."); return }
+            _ => { r.broken(s, u, "The upstream closed the connection.", false); return }
         }
     }
 }
 
 priv const MAX_REPLY_HEAD: u64 = 65_536
 
-fn Reactor.receive(mut r: Reactor, s: schema.Schema, u: u32, hangup: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.receive(mut r: Reactor, s: schema.Schema, u: u32, hangup: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let k = u.to_u64()
+    if r.ups[k].wrapped { r.receive_wrapped(s, u, hangup); return }
     let gen = r.ups[k].gen
     while true {
         let got = take(r.ups[k].raw, mut r.ups[k].rx, CHUNK)
@@ -249,7 +281,7 @@ fn Reactor.receive(mut r: Reactor, s: schema.Schema, u: u32, hangup: bool) needs
         if r.ups[k].state is .Idle { if !(got is .Later) { r.drop_up(u) }; return }
         match got {
             .Later => return,
-            .Broken => { r.broken(s, u, "The upstream closed the connection."); return }
+            .Broken => { r.broken(s, u, "The upstream closed the connection.", false); return }
             .End => { r.reply_ended(s, u); return }
             .Some(n) => {
                 r.progress(s, u)
@@ -261,20 +293,20 @@ fn Reactor.receive(mut r: Reactor, s: schema.Schema, u: u32, hangup: bool) needs
 }
 
 /// Looks at what has arrived. Finishes the request once the reply is complete.
-priv fn Reactor.progress(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.progress(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let k = u.to_u64()
     while r.ups[k].head is .None {
         let scan = r.ups[k].scan
         let end: u64 = http.scan_head(r.ups[k].rx.view_of(), mut scan) catch { _ => 0 }
         r.ups[k].scan = scan
         if end == 0 {
-            if r.ups[k].rx.len() > MAX_REPLY_HEAD { r.broken(s, u, "The upstream reply is not valid HTTP.") }
+            if r.ups[k].rx.len() > MAX_REPLY_HEAD { r.broken(s, u, "The upstream reply is not valid HTTP.", false) }
             return
         }
         let parsed: Option<http.ReplyHeadSpan> = try { .Some(http.parse_reply_head_span(r.ups[k].rx.view_of(), false)?) } catch { _ => .None }
-        let .Some(head) = parsed else { r.broken(s, u, "The upstream reply is not valid HTTP."); return }
+        let .Some(head) = parsed else { r.broken(s, u, "The upstream reply is not valid HTTP.", false); return }
         if head.status < 200 {
-            if head.status == 101 { r.broken(s, u, "The upstream reply is not valid HTTP."); return }
+            if head.status == 101 { r.broken(s, u, "The upstream reply is not valid HTTP.", false); return }
             r.ups[k].rx.consume(head.body_start)
             r.ups[k].scan = 0
             continue
@@ -292,7 +324,7 @@ priv fn Reactor.progress(mut r: Reactor, s: schema.Schema, u: u32) needs { std.s
     match head.framing {
         .Empty => r.replied(s, u, head.status, [], have == 0),
         .Sized(len) => {
-            if len > r.limits.reply { r.broken(s, u, "The upstream reply is too large."); return }
+            if len > r.limits.reply { r.broken(s, u, "The upstream reply is too large.", false); return }
             if have >= len {
                 let body = r.ups[k].rx.view_of()[head.body_start..head.body_start + len].to_vec()
                 r.replied(s, u, head.status, move body, have == len)
@@ -304,7 +336,7 @@ priv fn Reactor.progress(mut r: Reactor, s: schema.Schema, u: u32) needs { std.s
                 http.BodyTooLarge { .. } => { bad = "The upstream reply is too large."; 0 }
                 http.BadReply { .. } => { bad = "The upstream reply is not valid HTTP."; 0 }
             }
-            if bad != "" { r.broken(s, u, bad); return }
+            if bad != "" { r.broken(s, u, bad, false); return }
             // Everything that was decoded can go. The head is not needed any more.
             cut_out(mut r.ups[k].rx, head.body_start, used)
             if r.ups[k].decoder.is_done() {
@@ -312,7 +344,7 @@ priv fn Reactor.progress(mut r: Reactor, s: schema.Schema, u: u32) needs { std.s
                 r.replied(s, u, head.status, move body, r.ups[k].rx.len() == head.body_start)
             }
         }
-        .UntilClose => if have > r.limits.reply { r.broken(s, u, "The upstream reply is too large.") },
+        .UntilClose => if have > r.limits.reply { r.broken(s, u, "The upstream reply is too large.", false) },
     }
 }
 
@@ -323,7 +355,7 @@ priv fn cut_out(mut b: std.bytes.Bytes, at: u64, n: u64) {
     b.truncate(at + rest)
 }
 
-priv fn Reactor.reply_ended(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.reply_ended(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let k = u.to_u64()
     if r.ups[k].head is .Some(head) {
         if head.framing is .UntilClose {
@@ -332,24 +364,31 @@ priv fn Reactor.reply_ended(mut r: Reactor, s: schema.Schema, u: u32) needs { st
             return
         }
     }
-    r.broken(s, u, "The upstream closed the connection.")
+    r.broken(s, u, "The upstream closed the connection.", false)
 }
 
 /// Hands over a complete reply and frees the connection for the next request.
-priv fn Reactor.replied(mut r: Reactor, s: schema.Schema, u: u32, status: u16, move body: Vec<u8>, clean: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Reactor.replied(mut r: Reactor, s: schema.Schema, u: u32, status: u16, move body: Vec<u8>, clean: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let k = u.to_u64()
+    let extra = Extra {}
+    if r.curious { if r.ups[k].head is .Some(head) { extra = read_extra(r.ups[k].rx.view_of()[head.head_start..head.head_end], s, s.upstream.http_cache > 0) } }
+    r.finish_reply(s, u, status, move body, extra, clean)
+}
+
+fn Reactor.finish_reply(mut r: Reactor, s: schema.Schema, u: u32, status: u16, move body: Vec<u8>, move extra: Extra, clean: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let k = u.to_u64()
     let f = r.ups[k].fetch
     let h = r.ups[k].host
-    let sent = r.ups[k].sent >= r.fetches[f.to_u64()].tx.len()
-    r.settle_fetch(s, f, .Reply { status, body })
+    let sent = if r.ups[k].wrapped { r.ups[k].out.is_empty() || r.ups[k].h2 is .Some(_) } else { r.ups[k].sent >= r.fetches[f.to_u64()].tx.len() }
+    r.settle_fetch(s, f, .Reply { status, body, extra })
     if r.ups[k].keep && clean && sent && r.hosts[h.to_u64()].idle.len() < s.upstream.max_idle {
         r.ups[k].state = .Idle
         r.ups[k].fetch = NONE
-        r.ups[k].sent = 0
+        if !r.ups[k].wrapped { r.ups[k].sent = 0 }
         r.ups[k].scan = 0
         r.ups[k].head = .None
         r.ups[k].decoder = http.ChunkedDecoder.new()
-        if r.ups[k].rx.cap() > 262_144 { r.ups[k].rx = std.bytes.Bytes.new() } else { r.ups[k].rx.clear() }
+        if r.ups[k].h2 is .Some(_) { } else if r.ups[k].rx.cap() > 262_144 { r.ups[k].rx = std.bytes.Bytes.new() } else { r.ups[k].rx.clear() }
         r.ups[k].body.clear()
         r.ups[k].deadline = r.now + s.upstream.idle_timeout_s * 1000
         r.hosts[h.to_u64()].idle.push(u)

@@ -21,7 +21,7 @@ test "a working configuration" {
             type Post { id: Int! user: User @http(url: "http://api.test/users/{{.value.id}}.json#x") many: [User] @http(url: "http://api.test/u", query: [{key: "id", value: "{{.value.id}}"}], batchKey: ["id"]) }
             type User { id: ID }
         "#)?
-        assert s.server.port == 8001 && s.upstream.batch_size == 10 && s.warnings.len() == 1
+        assert s.server.port == 8001 && s.upstream.batch_size == 10 && s.warnings.is_empty()
         assert s.hosts.len() == 2
         assert s.hosts[0].authority == "localhost:9" && s.hosts[0].port == 9 && s.hosts[1].authority == "api.test"
         assert s.https[0].path.text() == "/p" && s.https[0].query.len() == 4
@@ -43,7 +43,7 @@ test "mistakes are reported together, with their place" {
         assert text == "Undeclared type 'Nope' was found [at Query.b]"
         text = faults("${HEAD}type Query { a: Int @http(url: \"http://h/{{.args.x}}\") c: Int @grpc(method: \"m\") d: Int }")
         assert text.contains("no argument 'x' found [at Query.a.@http.url]")
-        assert text.contains("@grpc is not supported yet [at Query.c.@grpc]")
+        assert text.contains("[at Query.c.@grpc")
         assert !text.contains("No resolver")
         assert faults("${HEAD}type Query { d: Int }") == "No resolver has been found in the schema [at Query.d]"
     }
@@ -52,28 +52,25 @@ test "mistakes are reported together, with their place" {
 test "what is refused" {
     provide { std.sys.Host } {
         let cases: Vec<(str, str)> = [
-            ("type Query { a: Int @http(url: \"https://h\") }", "https:// is not supported"),
+            ("type Query { a: Int @http(url: \"ftp://h\") }", "not an absolute"),
             ("type Query { a: Int @http(url: \"/x\") }", "not an absolute"),
             ("type Query { a(h: String!): Int @http(url: \"http://{{.args.h}}/x\") }", "must not depend on the query"),
             ("type Query { a(h: String!): Int @http(url: \"http://api{{.args.h}}/x\") }", "must not depend on the query"),
             ("type Query { a(h: String!): Int @http(url: \"{{.args.h}}\") }", "must not depend on the query"),
             ("type Query { a(h: String!): Int @http(url: \"http://api:{{.args.h}}\") }", "must not depend on the query"),
             ("type Query { a(h: String): Int @http(url: \"http://h/{{.args.h}}\") }", "nullable type"),
-            ("type Query { a: Int @http(url: \"http://h\", select: \"x\") }", "select is not supported yet"),
             ("type Query { a: Int @http(url: \"http://h\", nope: 1) }", "unknown option 'nope'"),
             ("type Query { a: Int @http(url: \"http://h\", headers: [{key: \"Host\", value: \"x\"}]) }", "not allowed"),
             ("type Query { a: Int @http(url: \"http://h/{{.env.NO_SUCH_VARIABLE_HERE}}\") }", "is not set"),
-            ("type Query { a: U @http(url: \"http://h\") } union U = A type A { a: Int }", "unions are not supported yet"),
-            ("type Query @cache(maxAge: 1) { a: Int @http(url: \"http://h\") }", "@cache is not supported"),
             ("type Query { a(x: I): Int @http(url: \"http://h\") } input I { x: I! }", "requires itself"),
-            ("type Query { a: Int @http(url: \"http://h\") @expr(body: 1) }", "more than one source"),
         ]
         for (sdl, want) in cases {
             let got = faults(sdl)
             if !got.contains(want) { assert got == want }
             assert got.contains(want)
         }
-        assert faults("schema @server(showcase: true) { query: Query } type Query { a: Int @expr(body: 1) }").contains("showcase is not supported yet")
+        assert faults("schema @server(showcase: true) { query: Query } type Query { a: Int @expr(body: 1) }").contains("showcase")
+        assert faults("schema @upstream(verifySSL: false) { query: Query } type Query { a: Int @expr(body: 1) }").contains("SSL_CERT_FILE")
         assert faults("schema @server(showcase: false) { query: Query } type Query { a: Int @expr(body: 1) }") == ""
         assert faults("type Query { a(x: I): Int @http(url: \"http://h\") } input I { x: [I!]! y: I }") == ""
     }

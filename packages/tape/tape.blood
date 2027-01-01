@@ -376,3 +376,14 @@ pub fn push_string(mut out: std.bytes.Bytes, s: [u8]) {
     push_escaped(mut out, s)
     out.push_byte('"')
 }
+
+/// Bytes as text, for use as the key of a map. Different bytes always give different text, which a
+/// lossy conversion does not: lengths, numbers and protobuf messages are not valid UTF-8.
+pub fn name_of(move bytes: Vec<u8>) -> str {
+    let plain = true
+    for b in bytes { if b >= 0x80 { plain = false; break } }
+    if plain { return std.Vec.into_str_lossy(move bytes) }
+    let out: Vec<u8> = []
+    for b in bytes { if b < 0x80 { out.push(b) } else { out.push(0xC0 | (b >> 6)); out.push(0x80 | (b & 0x3F)) } }
+    std.Vec.into_str_lossy(move out)
+}

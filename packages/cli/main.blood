@@ -7,15 +7,86 @@ Usage:
   blood-tailcall check FILE... [--n-plus-one-queries]   check it, without serving
 """
 
-priv fn say(level: str, text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$level $text") }
+fn say(level: str, text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$level $text") }
+
+/// The place of `src` when `from` links to it. Both can be addresses.
+priv fn beside(from: str, src: str) -> str {
+    if src.starts_with("/") || src.contains("://") { return src.clone() }
+    let cut: u64 = 0
+    for i in 0..from.len() { if from.byte(i) == '/' { cut = i + 1 } }
+    "${from[0..cut]}$src"
+}
+
+priv const MAX_FILES: u64 = 1000
+
+/// Reads the files, and the files that these link to.
+priv fn gather(files: Vec<str>) -> Vec<schema.File> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls } fails { Lost } {
+    let out: Vec<schema.File> = []
+    let seen: std.Set<str> = std.Set.new()
+    for name in files {
+        let text = read_file(name, [])?
+        let _ = seen.insert(name.clone())
+        out.push(schema.File { name: name.clone(), text })
+    }
+    let at: u64 = 0
+    while at < out.len() {
+        let from = out[at].name.clone()
+        for l in schema.links(out[at]) {
+            let name = beside(from, l.src)
+            if !seen.insert("${name}") && (l.kind is .Config || l.kind is .Protobuf || l.kind is .Grpc) { continue }
+            if out.len() >= MAX_FILES { fail Lost { why: "too many linked files" } }
+            if l.kind is .Grpc {
+                let found = reflect(name, l.headers) catch { Lost { why } => fail Lost { why: "could not read the services of $name, which $from links to: $why" } }
+                out.push(schema.File { name, text: "", kind: l.kind, id: l.id.clone(), descriptors: found })
+                continue
+            }
+            let text = read_file(name, l.headers) catch { Lost { why } => fail Lost { why: "$why, which $from links to" } }
+            out.push(schema.File { name: name.clone(), text: text.clone(), kind: l.kind, id: l.id.clone(), meta: l.meta.clone() })
+            if l.kind is .Protobuf { follow(name, text, l, mut out, mut seen)? }
+        }
+        at += 1
+    }
+    out
+}
+
+/// Adds what a .proto file imports. Imports count from the file that the configuration links to, or
+/// from `protoPaths`. Google's own files are built in.
+priv fn follow(first: str, text: str, l: schema.Link, mut out: Vec<schema.File>, mut seen: std.Set<str>) needs { std.sys.Fs, http.Client } fails { Lost } {
+    let todo: Vec<str> = [text.clone()]
+    while !todo.is_empty() {
+        let next = todo.pop() ?? ""
+        // What is wrong with a file is reported when it is loaded.
+        let wanted = rpc.imports(next) catch { _ => [] }
+        for w in wanted {
+            if w.starts_with("google/protobuf/") { continue }
+            let places: Vec<str> = [beside(first, w)]
+            if !w.contains("://") { for dir in l.proto_paths { places.push("$dir/$w") } }
+            let found = false
+            for p in places { if seen.contains(p) { found = true } }
+            for p in places {
+                if found { break }
+                let got = read_file(p, l.headers) catch { _ => continue }
+                found = true
+                let _ = seen.insert(p.clone())
+                if out.len() >= MAX_FILES { fail Lost { why: "too many linked files" } }
+                todo.push(got.clone())
+                out.push(schema.File { name: p.clone(), text: got, kind: .Protobuf })
+            }
+            if !found { fail Lost { why: "could not read $w, which $first imports" } }
+        }
+    }
+}
+
+priv fn read_file(name: str, headers: Vec<schema.Pair>) -> str needs { std.sys.Fs, http.Client } fails { Lost } {
+    if name.starts_with("http://") || name.starts_with("https://") {
+        return download(name, headers) catch { Lost { why } => fail Lost { why: "could not read $name ($why)" } }
+    }
+    std.sys.Fs.read_text(name) catch { _ => fail Lost { why: "could not read $name" } }
+}
 
 /// Reads and checks every file. Prints what is wrong and gives `None` if anything is.
-priv fn read(files: Vec<str>) -> Option<schema.Schema> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let texts: Vec<schema.File> = []
-    for name in files {
-        let text = std.sys.Fs.read_text(name) catch { _ => { say("ERROR", "could not read $name"); return .None } }
-        texts.push(schema.File { name: name.clone(), text })
-    }
+priv fn read(files: Vec<str>) -> Option<schema.Schema> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls } {
+    let texts = gather(files) catch { Lost { why } => { say("ERROR", why); return .None } }
     let s = schema.load(texts) catch {
         schema.Invalid { faults } => {
             say("ERROR", "Invalid Configuration")
@@ -35,23 +106,30 @@ priv fn report_n_plus_one(s: schema.Schema, queries: bool) needs { std.sys.Stdio
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let args = std.os.args()
-        let files: Vec<str> = []
-        let queries = false
-        for i in 1..std.num.max(args.len(), 1) {
-            if args[i] == "--n-plus-one-queries" { queries = true }
-            else if args[i].starts_with("-") { say("ERROR", "unknown option ${args[i]}"); return 2 }
-            else { files.push(args[i].clone()) }
-        }
-        let command = if args.len() > 0 { args[0].clone() } else { "" }
-        if files.is_empty() || !(command == "start" || command == "check") { std.sys.Stdio.eprintln(USAGE); return 2 }
-        let .Some(s) = read(files) else { return 1 }
-        report_n_plus_one(s, queries)
-        if command == "check" { return 0 }
-        server.serve(s, server.Limits {}) { port =>
-            say(" INFO", "Listening on http://${s.server.hostname}:$port${s.server.graphql_path}")
-        } catch { server.Trouble { why } => { say("ERROR", why); return 1 } }
-        0
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup } {
+        let .Some(name) = std.sys.Env.var_non_empty("SSL_CERT_FILE") else { provide { http.Client.Live } { return run() } }
+        let pem = std.sys.Fs.read_text(name) catch { _ => { say("ERROR", "could not read $name, which SSL_CERT_FILE names"); return 1 } }
+        provide { Roots(std.bytes.of_str(pem).clone()), http.Client.Live } { run() }
     }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, http.Client, tls.Tls } {
+    let args = std.os.args()
+    let files: Vec<str> = []
+    let queries = false
+    for i in 1..std.num.max(args.len(), 1) {
+        if args[i] == "--n-plus-one-queries" { queries = true }
+        else if args[i].starts_with("-") { say("ERROR", "unknown option ${args[i]}"); return 2 }
+        else { files.push(args[i].clone()) }
+    }
+    let command = if args.len() > 0 { args[0].clone() } else { "" }
+    if files.is_empty() || !(command == "start" || command == "check") { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let .Some(s) = read(files) else { return 1 }
+    report_n_plus_one(s, queries)
+    server.examine(s) catch { server.Trouble { why } => { say("ERROR", why); return 1 } }
+    if command == "check" { return 0 }
+    server.serve(s, server.Limits {}) { port =>
+        say(" INFO", "Listening on http://${s.server.hostname}:$port${s.server.graphql_path}")
+    } catch { server.Trouble { why } => { say("ERROR", why); return 1 } }
+    0
 }

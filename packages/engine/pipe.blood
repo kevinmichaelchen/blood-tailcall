@@ -1,0 +1,276 @@
+/// Fields that need more than one piece of work: `@call`, `@js`, `select`, several sources, and the
+/// entities of Apollo Federation.
+namespace engine
+
+/// One walk through a pipe. It stops while a request is on its way.
+@derive(Copy)
+struct Frame {
+    step: u32,
+    /// The object that the field belongs to.
+    at: Ref,
+    pipe: u32,
+    pc: u32,
+    args: Option<Ref>,
+    cur: Ref,
+    join: u32,
+    part: u32,
+    /// For an entity its type, which the value does not have to say.
+    entity: u32,
+}
+
+/// Several pipes whose values are joined.
+struct Join { frame: u32, left: u32, parts: Vec<Option<Ref>>, failed: Option<u32> }
+
+fn Run.start_pipe(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, f: Frame) {
+    if r.frames.len() >= 200_000 { r.kill("The request is too expensive."); return }
+    r.frames.push(f)
+    r.go(mut docs, s, plan, limits, r.frames.len().to_u32() - 1)
+}
+
+/// Goes on until there is something to wait for, or the end.
+fn Run.go(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, f: u32) {
+    let at = f.to_u64()
+    while r.dead is .None {
+        let fr = r.frames[at]
+        let pc = fr.pc.to_u64()
+        if pc >= s.pipes[fr.pipe.to_u64()].len() {
+            r.end_pipe(mut docs, s, plan, limits, f, .One { at: fr.cur })
+            return
+        }
+        r.frames[at].pc += 1
+        r.work -= 1
+        match s.pipes[fr.pipe.to_u64()][pc] {
+            .Http(i) => { r.request(mut docs, s, plan, limits, fr.step, i, fr.at, f); return }
+            .Expr(i) => {
+                let .Some(to) = r.evaluate(mut docs, s, plan, fr.step, i, fr.at, fr.args) else { r.break_pipe(mut docs, s, plan, limits, f, "The expression did not give valid JSON."); return }
+                r.frames[at].cur = to
+            }
+            .Feed => r.frames[at].args = .Some(fr.cur),
+            .Args(i) => {
+                let .Some(to) = r.evaluate(mut docs, s, plan, fr.step, i, fr.at, fr.args) else { r.break_pipe(mut docs, s, plan, limits, f, "The arguments did not give valid JSON."); return }
+                r.frames[at].args = .Some(to)
+            }
+            .Take(i) => r.frames[at].cur = r.take(mut docs, fr.cur, s.paths[i.to_u64()]),
+            .Script(i) => match r.apply(mut docs, s.names[i.to_u64()], fr.cur) {
+                .Ok(to) => r.frames[at].cur = to,
+                .Err(why) => { r.break_pipe(mut docs, s, plan, limits, f, why); return }
+            },
+            .Merge(m) => {
+                let parts = s.merges[m.to_u64()]
+                let j = r.joins.len().to_u32()
+                r.joins.push(Join { frame: f, left: parts.len().to_u32(), parts: Vec.filled(parts.len(), .None), failed: .None })
+                for p in 0..parts.len() {
+                    r.start_pipe(mut docs, s, plan, limits, Frame { step: fr.step, at: fr.at, pipe: parts[p], pc: 0, args: fr.args, cur: fr.at, join: j, part: p.to_u32(), entity: NONE })
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn Run.break_pipe(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, f: u32, why: str) {
+    if r.dead is .Some(_) { return }
+    let l = r.fault(why)
+    r.end_pipe(mut docs, s, plan, limits, f, l)
+}
+
+/// A request that a pipe waited for is done.
+fn Run.resume(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, f: u32, link: Link) {
+    match link {
+        .One(at) => r.frames[f.to_u64()].cur = at,
+        .Null | .Wait => r.frames[f.to_u64()].cur = Ref { doc: NULL_DOC, node: 0 },
+        .Failed(_) => { r.end_pipe(mut docs, s, plan, limits, f, link); return }
+        .Many { doc, first, count } => {
+            let text: Vec<u8> = ['[']
+            for i in first..first + count { if i > first { text.push(',') }; text.push_bytes(docs.doc(doc).json(docs.many(doc, i))) }
+            text.push(']')
+            let .Some(to) = r.parse_held(mut docs, move text) else { return }
+            r.frames[f.to_u64()].cur = to
+        }
+    }
+    r.go(mut docs, s, plan, limits, f)
+}
+
+/// Keeps JSON that this server made itself.
+priv fn Run.parse_held(mut r: Run, mut docs: Docs, move text: Vec<u8>) -> Option<Ref> {
+    r.work -= text.len().to_i64()
+    if r.work < 0 { r.kill("The request is too expensive."); return .None }
+    let doc = tape.Doc.parse(move text) catch { _ => { r.kill("A value is too large."); return .None } }
+    r.hold(mut docs, move doc)
+}
+
+priv fn Run.end_pipe(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, f: u32, link: Link) {
+    let fr = r.frames[f.to_u64()]
+    if fr.join != NONE {
+        let j = fr.join.to_u64()
+        if link is .Failed(x) { if r.joins[j].failed is .None { r.joins[j].failed = .Some(x) } }
+        if link is .One(at) { r.joins[j].parts[fr.part.to_u64()] = .Some(at) }
+        r.joins[j].left -= 1
+        if r.joins[j].left > 0 { return }
+        let back = r.joins[j].frame
+        if r.joins[j].failed is .Some(x) { r.resume(mut docs, s, plan, limits, back, .Failed { at: x }); return }
+        let parts: Vec<Ref> = []
+        for p in r.joins[j].parts { if p is .Some(at) { parts.push(at) } }
+        let text: Vec<u8> = []
+        push_merged(mut text, docs, parts, mut r.work)
+        let .Some(to) = r.parse_held(mut docs, move text) else { return }
+        r.resume(mut docs, s, plan, limits, back, .One { at: to })
+        return
+    }
+    if fr.entity != NONE {
+        r.links.set(slot_of(fr.step, fr.at), link)
+        if link is .One(at) {
+            if docs.doc(at.doc).kind(at.node) is .Obj {
+                for v in plan.steps[fr.step.to_u64()].variants { if v.ty == fr.entity { r.members(mut docs, s, plan, limits, v.first, v.last, at); return } }
+            }
+        }
+        return
+    }
+    r.settle(mut docs, s, plan, limits, Consumer { step: fr.step, at: fr.at, key: 0, frame: NONE }, link)
+}
+
+/// Joins values: objects by their members, lists one after the other, and else the last one counts.
+priv fn push_merged(mut out: Vec<u8>, docs: Docs, parts: Vec<Ref>, mut work: i64) {
+    work -= 1
+    if parts.is_empty() || work < 0 { out.push_str("null"); return }
+    let last = parts[parts.len() - 1]
+    let kind = docs.doc(last.doc).kind(last.node)
+    let same: Vec<Ref> = []
+    for p in parts { if docs.doc(p.doc).kind(p.node) == kind { same.push(p) } }
+    if same.len() == 1 || !(kind is .Obj || kind is .Arr) { out.push_bytes(docs.doc(last.doc).json(last.node)); return }
+    if kind is .Arr {
+        out.push('[')
+        let first = true
+        for p in same {
+            let d = docs.doc(p.doc)
+            let i = p.node + 1
+            while i < d.nodes[p.node.to_u64()].next { if !first { out.push(',') }; first = false; out.push_bytes(d.json(i)); i = d.nodes[i.to_u64()].next }
+        }
+        out.push(']')
+        return
+    }
+    let names: Vec<str> = []
+    let values: Map<str, Vec<Ref>> = Map.new()
+    for p in same {
+        let d = docs.doc(p.doc)
+        let i = p.node + 1
+        while i < d.nodes[p.node.to_u64()].next {
+            let key = d.text(i) ?? ""
+            work -= 1
+            if values.remove(key) is .Some(list) { list.push(Ref { doc: p.doc, node: i + 1 }); values.insert(key, list) }
+            else { names.push(key.clone()); values.insert(key, [Ref { doc: p.doc, node: i + 1 }]) }
+            i = d.nodes[(i + 1).to_u64()].next
+        }
+    }
+    out.push('{')
+    for n in 0..names.len() {
+        if n > 0 { out.push(',') }
+        let label = std.bytes.Bytes.new()
+        tape.push_string(mut label, names[n])
+        out.push_bytes(label.view_of())
+        out.push(':')
+        let inner: Vec<Ref> = if values.lookup(names[n]) is .Some(list) { list } else { [] }
+        push_merged(mut out, docs, inner, mut work)
+    }
+    out.push('}')
+}
+
+/// Goes down along a path. A list without a number in the path stands for all its items.
+priv fn Run.take(mut r: Run, mut docs: Docs, from: Ref, path: Vec<str>) -> Ref {
+    let nothing = Ref { doc: NULL_DOC, node: 0 }
+    if !spreads(docs.doc(from.doc), from.node, path) {
+        if docs.doc(from.doc).path(from.node, path) is .Some(node) { return Ref { doc: from.doc, node } }
+        return nothing
+    }
+    let text: Vec<u8> = []
+    push_taken(mut text, docs.doc(from.doc), from.node, path, 0, mut r.work)
+    r.parse_held(mut docs, move text) ?? nothing
+}
+
+priv fn index_of(s: str) -> bool { std.num.parse_u64(s) catch { _ => return false }; true }
+
+priv fn spreads(d: tape.Doc, node: u32, path: Vec<str>) -> bool {
+    let at = node
+    for p in path {
+        if d.kind(at) is .Arr {
+            if !index_of(p) { return true }
+            let .Some(v) = d.at(at, std.num.parse_u64(p) ?? 0) else { return false }
+            at = v
+        } else { let .Some(v) = d.get(at, p) else { return false }; at = v }
+    }
+    false
+}
+
+priv fn push_taken(mut out: Vec<u8>, d: tape.Doc, node: u32, path: Vec<str>, depth: u64, mut work: i64) {
+    work -= 1
+    if work < 0 { out.push_str("null"); return }
+    if depth == path.len() { out.push_bytes(d.json(node)); return }
+    if (d.kind(node) is .Arr) && !index_of(path[depth]) {
+        out.push('[')
+        let i = node + 1
+        while i < d.nodes[node.to_u64()].next { if i > node + 1 { out.push(',') }; push_taken(mut out, d, i, path, depth, mut work); i = d.nodes[i.to_u64()].next }
+        out.push(']')
+        return
+    }
+    let next: Option<u32> = if d.kind(node) is .Arr { d.at(node, std.num.parse_u64(path[depth]) ?? 0) } else { d.find(node, path[depth], mut work) }
+    if next is .Some(v) { push_taken(mut out, d, v, path, depth + 1, mut work) } else { out.push_str("null") }
+}
+
+/// Starts the work for every representation that the router sent.
+fn Run.entities(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, k: u32, at: Ref) {
+    if r.links.find(slot_of(k, at)) is .Some(_) { return }
+    let args = args_of(plan, r.args, r.empty, k)
+    let text: Vec<u8> = if args.get(0, "representations") is .Some(list) { args.json(list).to_vec() } else { std.bytes.of_str("[]") }
+    let .Some(list) = r.parse_held(mut docs, move text) else { return }
+    r.links.set(slot_of(k, at), .One { at: list })
+    let node = list.node + 1
+    while node < docs.doc(list.doc).nodes[list.node.to_u64()].next && r.dead is .None {
+        let one = Ref { doc: list.doc, node }
+        let d = docs.doc(list.doc)
+        let name = if d.get(node, "__typename") is .Some(n) { d.text(n) ?? "" } else { "" }
+        node = d.nodes[node.to_u64()].next
+        let source: Option<schema.Source> = .None
+        let ty = s.find(name) ?? NONE
+        if ty != NONE { source = s.types[ty.to_u64()].entity }
+        match source {
+            .Some(.Pipe(p)) => r.start_pipe(mut docs, s, plan, limits, Frame { step: k, at: one, pipe: p, pc: 0, args: .None, cur: one, join: NONE, part: 0, entity: ty }),
+            .Some(.Http(i)) => {
+                r.frames.push(Frame { step: k, at: one, pipe: EMPTY_PIPE, pc: 0, args: .None, cur: one, join: NONE, part: 0, entity: ty })
+                r.request(mut docs, s, plan, limits, k, i, one, r.frames.len().to_u32() - 1)
+            }
+            .Some(.Expr(i)) => {
+                r.frames.push(Frame { step: k, at: one, pipe: EMPTY_PIPE, pc: 0, args: .None, cur: one, join: NONE, part: 0, entity: ty })
+                let f = r.frames.len().to_u32() - 1
+                let l: Link = if r.evaluate(mut docs, s, plan, k, i, one, .None) is .Some(to) { .One { at: to } } else { r.fault("The expression did not give valid JSON.") }
+                r.end_pipe(mut docs, s, plan, limits, f, l)
+            }
+            _ => { let l = r.fault(if name == "" { "expected __typename to be the part of the representation" } else { "Cannot find a resolver for type: `$name`" }); r.links.set(slot_of(k, one), l) }
+        }
+    }
+}
+
+/// `Schema.pipes` starts with a pipe that does nothing.
+priv const EMPTY_PIPE: u32 = 0
+
+/// What an interface or union value turned out to be.
+@derive(Copy)
+enum Typed { None, One { ty: u32, first: u32, last: u32, at: Ref } }
+
+/// Finds the type of a value. It can carry `__typename`, or the member that `@discriminate` names.
+/// Without these it has to be `{"TypeName": {..}}`.
+fn typed(s: schema.Schema, st: Step, d: tape.Doc, at: Ref) -> Typed {
+    if !(d.kind(at.node) is .Obj) { return .None }
+    let node = at.node
+    let name: Option<str> = .None
+    if d.get(at.node, "__typename") is .Some(n) { name = d.text(n) }
+    else if st.tag is .Some(t) { if d.get(at.node, t) is .Some(n) { name = d.text(n) } }
+    else if at.node + 1 < d.nodes[at.node.to_u64()].next {
+        // Exactly one member.
+        if d.nodes[(at.node + 2).to_u64()].next == d.nodes[at.node.to_u64()].next { name = d.text(at.node + 1); node = at.node + 2 }
+    }
+    let .Some(n) = name else { return .None }
+    let .Some(ty) = s.find(n) else { return .None }
+    if !(d.kind(node) is .Obj) { return .None }
+    for v in st.variants { if v.ty == ty { return .One { ty, first: v.first, last: v.last, at: Ref { doc: at.doc, node } } } }
+    .None
+}

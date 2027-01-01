@@ -89,7 +89,7 @@ pub struct EnumDef { pub name: str, pub desc: Option<str>, pub directives: Vec<D
 pub enum Body {
     Scalar,
     Object { implements: Vec<str>, fields: Vec<FieldDef> },
-    Interface { fields: Vec<FieldDef> },
+    Interface { implements: Vec<str>, fields: Vec<FieldDef> },
     Union { members: Vec<str> },
     Enum { values: Vec<EnumDef> },
     Input { fields: Vec<InputDef> },

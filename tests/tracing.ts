@@ -20,10 +20,14 @@ const upstream = http.createServer((req, res) => {
 const up = `http://127.0.0.1:${await listen(upstream)}`;
 
 type Span = { traceId: string; spanId: string; parentSpanId?: string; name: string; kind: number; links?: { traceId: string; spanId: string }[]; status?: { code: number }; attributes: { key: string; value: any }[]; startTimeUnixNano: string; endTimeUnixNano: string };
+let logs: any[] = [], metrics: any[] = [];
 let spans: Span[] = [], exports: { headers: http.IncomingHttpHeaders; url: string; service: string }[] = [];
 const collector = () => http.createServer((req, res) => {
   let body = ""; req.on("data", (d) => (body += d)); req.on("end", () => {
-    for (const r of JSON.parse(body).resourceSpans) { exports.push({ headers: req.headers, url: req.url!, service: r.resource.attributes[0].value.stringValue }); for (const s of r.scopeSpans) spans.push(...s.spans); }
+    const got = JSON.parse(body);
+    for (const r of got.resourceLogs ?? []) for (const x of r.scopeLogs) logs.push(...x.logRecords);
+    for (const r of got.resourceMetrics ?? []) for (const x of r.scopeMetrics) metrics = x.metrics;
+    for (const r of got.resourceSpans ?? []) { exports.push({ headers: req.headers, url: req.url!, service: r.resource.attributes[0].value.stringValue }); for (const s of r.scopeSpans) spans.push(...s.spans); }
     res.writeHead(200, { "content-type": "application/json" }).end("{}");
   });
 });
@@ -112,7 +116,7 @@ const telemetry = (port: number) => `@telemetry(export: {otlp: {url: "http://127
   check(((await s.log()).match(/Telemetry is being lost/g) ?? []).length === 1, "down: said once", await s.log());
   const again = collector(); await listen(again, cp); await ask(s, "{ two { id } }"); await Bun.sleep(1400); await ask(s, "{ two { id } }"); await until(() => spans.length > 0);
   check(spans.length > 0, "back: spans arrive again"); await Bun.sleep(300);
-  check(/Telemetry arrives again\. \d+ spans were lost/.test(await s.log()), "back: says how many were lost", await s.log());
+  check(/Telemetry arrives again\. \d+ spans and log records were lost/.test(await s.log()), "back: says how many were lost", await s.log());
   s.stop(); again.closeAllConnections(); again.close();
 }
 
@@ -124,11 +128,38 @@ const telemetry = (port: number) => `@telemetry(export: {otlp: {url: "http://127
   check(worst < 300, "mute: no request waits for the collector", worst); s.stop(); mute.closeAllConnections(); mute.close();
 }
 
+// Logs, metrics and the headers of clients.
+{
+  const k = collector(); const s = must(await serve(telemetry(await listen(k)).replace(/\)$/, ', requestHeaders: ["X-Tenant"])'), "", { KEY: "k", OTEL_METRIC_EXPORT_INTERVAL: "300" }));
+  spans = []; logs = []; await ask(s, "{ one(id: 1) { id } gone { id } }", { traceparent: parent, "x-tenant": "acme" }); await ask(s, "{ two { id } }", { "x-other": "no" });
+  await until(() => logs.length > 0 && spans.length >= 5 && metrics.some((m) => m.name === "http.server.request.count" && m.sum.dataPoints[0]?.asInt === "2"));
+  const failed = spans.find((x) => x.status?.code === 2 && x.kind === 3);
+  check(logs.length === 1 && logs[0].traceId === T && logs[0].spanId === failed?.spanId && /^GET \/x: /.test(logs[0].body.stringValue), "logs: a failed call, in its span", logs);
+  check(spans.filter((x) => attr(x, "http.request.header.x-tenant") === "acme").length === 1 && spans.every((x) => !attr(x, "http.request.header.x-other")), "requestHeaders: on the request span", spans);
+  const points = (n: string) => metrics.find((m) => m.name === n)?.[n.endsWith("count") ? "sum" : "histogram"].dataPoints ?? [];
+  const label = (p: any, n: string) => p.attributes.find((x: any) => x.key === n)?.value, calls = points("http.client.request.count");
+  check(points("http.server.request.count")[0]?.asInt === "2" && calls.length === 3 && calls.some((p: any) => label(p, "error.type")) && calls.some((p: any) => label(p, "http.route")?.stringValue === "/one/{args.id}"), "metrics: counts", metrics);
+  const time = points("http.server.request.duration")[0]; check(time?.count === "2" && time.sum > 0 && time.bucketCounts.reduce((a: number, b: string) => a + Number(b), 0) === 2 && time.bucketCounts.length === time.explicitBounds.length + 1, "metrics: times", time);
+  s.stop(); k.closeAllConnections(); k.close();
+}
+{
+  const s = must(await serve('@telemetry(export: {prometheus: {path: "/stats"}})'));
+  calls = []; await Promise.all(Array.from({ length: 50 }, () => ask(s, "{ two { id } bad { id } }", { traceparent: parent }))); await Bun.sleep(250);
+  const r = await fetch(`http://127.0.0.1:${s.port}/stats`), text = await r.text();
+  check(r.headers.get("content-type")?.startsWith("text/plain; version=0.0.4") && /http_server_request_count_total\{[^}]*\} 50\n/.test(text), "prometheus: requests", text);
+  check(new RegExp(`http_client_request_count_total\\{[^}]*http_route="/bad",http_response_status_code="503"\\} ${calls.filter((c) => c.path === "/bad").length}\n`).test(text), "prometheus: calls", text);
+  check(text.split("\n").every((l) => !l || /^# (HELP|TYPE) \S+ .+$|^\w+(\{(\w+="[^"]*",?)+\})? [\d.]+$/.test(l)), "prometheus: every line can be read", text);
+  check(calls[0]?.headers.traceparent === parent, "prometheus: no spans, so the trace passes through"); s.stop();
+}
+for (const pretty of [false, true]) {
+  const s = must(await serve(`@telemetry(export: {stdout: {pretty: ${pretty}}})`)); await ask(s, "{ two { id } }"); await Bun.sleep(1300);
+  const text = await s.log(); check(text.includes(pretty ? '"resourceSpans": [\n' : '{"resourceSpans":[{') && text.includes("GET /two"), `stdout: spans, pretty ${pretty}`, text); s.stop();
+}
+
 // What is not supported stops the start.
 for (const [t, want] of [
-  ['@telemetry(export: {otlp: {url: "http://localhost:4317"}})', "4318"], ['@telemetry(export: {stdout: {pretty: true}})', "export.stdout is not supported"],
-  ['@telemetry(export: {prometheus: {path: "/m"}})', "export.prometheus is not supported"], ['@telemetry(export: {otlp: {url: "https://x"}})', "https:// is not supported"],
-  ['@telemetry(requestHeaders: ["x"])', "requestHeaders is not supported"], ['@telemetry(export: {otlp: {}})', "url is required"],
+  ['@telemetry(export: {otlp: {url: "http://localhost:4317"}})', "4318"], ['@telemetry(export: {apollo: {apiKey: "x"}})', "Apollo Studio is not supported"],
+  ['@telemetry(export: {prometheus: {format: protobuf}})', "only text"], ['@telemetry(export: {prometheus: {path: "m"}})', "must start with /"], ['@telemetry(requestHeaders: ["a b"])', "not the name of a header"], ['@telemetry(export: {otlp: {}})', "url is required"],
 ] as const) { const s = await serve(t); check(typeof s === "string" && s.includes(want), `refused: ${t}`, typeof s === "string" ? s : "started"); if (typeof s !== "string") s.stop(); }
 
 upstream.closeAllConnections();

@@ -2,11 +2,15 @@
 namespace schema
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Scalar, Object, Enum, Input }
+pub enum Kind { Scalar, Object, Enum, Input, Interface, Union }
 
 /// How results and arguments of a scalar are checked. `Any` passes everything through.
 @derive(Copy, Eq, Show)
-pub enum Scalar { Int, Float, Str, Bool, Id, Any }
+pub enum Scalar {
+    Int, Float, Str, Bool, Id, Any, Email, Phone, Moment, Url, Bytes,
+    /// Up to 32 bits it is a number, above that a string of digits, as in Tailcall.
+    Whole { bits: u8, signed: bool },
+}
 
 /// A type reference: an index into `Schema.types`, and its lists and exclamation marks.
 @derive(Copy, Eq, Show)
@@ -20,6 +24,10 @@ pub enum Source {
     Parent,
     Http { at: u32 },
     Expr { at: u32 },
+    /// Several things one after the other, in `Schema.pipes`.
+    Pipe { at: u32 },
+    /// `_entities` of Apollo Federation: each representation goes to the source of its type.
+    Entities,
     /// An empty object, for a root field that only groups other fields.
     Group,
     /// `__schema` and `__type`.
@@ -27,16 +35,44 @@ pub enum Source {
     MetaType,
 }
 
+/// One piece of work on the way to a value. Each has a current value, which starts as the parent
+/// of the field, and arguments, which start as those of the field.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    Http { at: u32 },
+    Expr { at: u32 },
+    /// The current value becomes the arguments of what follows.
+    Feed,
+    /// An expression becomes the arguments of what follows.
+    Args { at: u32 },
+    /// Goes down into the current value along `Schema.paths`.
+    Take { at: u32 },
+    /// A function of the script, in `Schema.names`.
+    Script { at: u32 },
+    /// Runs several pipes, listed in `Schema.merges`, and joins what they give.
+    Merge { at: u32 },
+}
+
 pub struct Field {
     pub name: str,
+    /// Where the value is inside the parent, when the parent has it. Usually one name.
+    pub path: Vec<str> = [],
     pub desc: Option<str>,
     pub args: Vec<Input>,
     pub ty: Ty,
     pub source: Source,
     pub deprecated: Option<str>,
+    /// Who may read it, an index into `Schema.guards`.
+    pub guard: Option<u32> = .None,
+    /// The member that names the type of a value, for an interface or a union.
+    pub tag: Option<str> = .None,
 }
 
-pub struct EnumValue { pub name: str, pub desc: Option<str>, pub deprecated: Option<str> }
+pub struct EnumValue {
+    pub name: str, pub desc: Option<str>, pub deprecated: Option<str>,
+    /// Other spellings that upstreams use.
+    pub aliases: Vec<str> = [],
+}
 
 pub struct Type {
     pub name: str,
@@ -47,6 +83,14 @@ pub struct Type {
     pub field_at: Map<str, u32>,
     pub inputs: Vec<Input> = [],
     pub values: Vec<EnumValue> = [],
+    /// The interfaces an object or interface has.
+    pub interfaces: Vec<u32> = [],
+    /// The object types a value of an interface or union can have.
+    pub possible: Vec<u32> = [],
+    /// What upstream values of this type have, also when the field is renamed or left out.
+    pub members: Map<str, Ty> = Map.new(),
+    /// Where an entity of Apollo Federation comes from.
+    pub entity: Option<Source> = .None,
     /// One of the types of the introspection system.
     pub meta: bool = false,
     /// An object without values of its own: every field is fetched or computed.
@@ -61,6 +105,8 @@ pub enum Var { Args, Value, Headers }
 /// How a template expression is written into the text around it.
 @derive(Copy, Eq, Show)
 pub enum How {
+    /// As a value in GraphQL syntax. The type says which strings are names of an enum.
+    Literal { ty: Option<Ty> },
     /// As text, objects as JSON.
     Text,
     /// As text inside a JSON string.
@@ -87,9 +133,36 @@ pub struct Param {
 pub struct Header { pub key: str, pub value: Template }
 
 /// Many keys in one request. Parameter `param` repeats, and replies are matched by `path`.
-pub struct Batch { pub param: u64, pub path: Vec<str> }
+pub struct Batch {
+    pub param: u64, pub path: Vec<str>,
+    /// The one expression in the body, when the keys go there. Each key brings its own body.
+    pub in_body: Option<Template> = .None,
+}
+
+/// What is asked for through an `Http`.
+@derive(Copy, Eq, Show)
+pub enum Speaks { Plain, Graphql { at: u32 }, Grpc { at: u32 } }
+
+/// A field of another GraphQL server.
+pub struct Graphql { pub name: str, pub args: Vec<Header>, pub batch: bool, pub mutation: bool }
+
+/// A method of a gRPC service.
+pub struct Grpc {
+    pub method: str, pub body: Option<Template>,
+    /// `/package.Service/Method`, and the messages that go there and come back.
+    pub path: str = "", pub input: u32 = 0, pub output: u32 = 0,
+    /// For a batch, the list in the input that gets the single requests.
+    pub list: str = "",
+}
 
 pub struct Http {
+    pub speaks: Speaks = .Plain,
+    /// Seconds are too coarse for tests, so milliseconds. 0 keeps nothing.
+    pub keep_ms: u64 = 0,
+    /// The body is sent as `a=1&b=2`.
+    pub form: bool = false,
+    /// A function of the script that sees each request first.
+    pub on_request: Option<str> = .None,
     pub method: str,
     pub host: u32,
     pub path: Template,
@@ -102,7 +175,12 @@ pub struct Http {
 
 /// An upstream server. `dial` and `port` differ from `authority` when a proxy is set.
 @derive(Eq)
-pub struct Host { pub dial: str, pub port: u16, pub authority: str, pub proxied: bool }
+pub struct Host {
+    pub dial: str, pub port: u16, pub authority: str, pub proxied: bool,
+    pub tls: bool = false,
+    /// HTTP/2 only, as gRPC needs.
+    pub h2: bool = false,
+}
 
 pub struct Pair { pub key: str, pub value: str }
 
@@ -117,6 +195,28 @@ pub struct Server {
     pub graphql_path: str = "/graphql",
     pub status_path: str = "/status",
     pub vars: Vec<Pair> = [],
+    pub cors: Option<Cors> = .None,
+    /// Answers carry the strictest `cache-control` of the replies they were made from.
+    pub cache_control: bool = false,
+    pub set_cookies: bool = false,
+    /// Headers of upstream replies that are passed on, in lower case.
+    pub experimental: Vec<str> = [],
+    /// A request may hold a list of queries.
+    pub batch_requests: bool = false,
+    pub federation: bool = false,
+    pub tracing: bool = false,
+    pub script_ms: u64 = 1000,
+}
+
+pub struct Cors {
+    pub credentials: bool = false,
+    pub headers: Vec<str> = [],
+    pub methods: Vec<str> = [],
+    pub origins: Vec<str> = [],
+    pub private_network: bool = false,
+    pub expose: Vec<str> = [],
+    pub max_age: Option<u64> = .None,
+    pub vary: Vec<str> = ["origin", "access-control-request-method", "access-control-request-headers"],
 }
 
 pub struct Upstream {
@@ -130,12 +230,67 @@ pub struct Upstream {
     pub batch: bool = false,
     pub batch_size: u64 = 100,
     pub proxy: Option<Host> = .None,
+    pub batch_headers: Vec<str> = [],
+    /// How many replies to keep as long as their `cache-control` allows.
+    pub http_cache: u64 = 0,
+    pub on_request: Option<str> = .None,
+    pub h2: bool = false,
 }
 
+/// Who can prove who they are, from `@link(type: Htpasswd)` and `@link(type: Jwks)`.
+pub enum Login {
+    /// Names and hashed passwords.
+    Basic { users: Vec<Pair> },
+    Jwt { keys: str, issuer: Option<str>, audiences: Vec<str>, optional_kid: bool },
+}
+pub struct Provider { pub id: str, pub login: Login }
+
+/// A query that answers a plain HTTP request, from `@rest`.
+pub struct Rest {
+    pub method: str,
+    pub path: Vec<RestPart>,
+    /// The name of a parameter and of the variable that gets it.
+    pub query: Vec<Pair>,
+    /// The variable that gets the body.
+    pub body: Option<str>,
+    pub vars: Vec<Pair>,
+    /// The operation without `@rest`.
+    pub text: str,
+    pub name: str,
+}
+pub enum RestPart { Is { text: str }, Var { name: str } }
+
 /// Where spans go, as OTLP over HTTP.
-pub struct Telemetry { pub host: u32, pub path: str, pub headers: Vec<Pair>, pub service: str }
+/// Where telemetry goes.
+pub enum Export {
+    /// A collector for OTLP over HTTP. `/v1/traces` and the like come after `base`.
+    Otlp { host: u32, base: str, headers: Vec<Pair> },
+    Stdout { pretty: bool },
+    /// Only metrics, for Prometheus to fetch.
+    Prometheus { path: str },
+}
+pub struct Telemetry {
+    pub export: Export, pub service: str,
+    /// Headers of clients that go with their spans, in lower case.
+    pub headers: Vec<str> = [],
+    /// Milliseconds between two exports of metrics.
+    pub metrics_ms: u64 = 60_000,
+}
 
 pub struct Schema {
+    pub graphqls: Vec<Graphql> = [],
+    pub grpcs: Vec<Grpc> = [],
+    pub pipes: Vec<Vec<Op>> = [],
+    pub paths: Vec<Vec<str>> = [],
+    pub names: Vec<str> = [],
+    pub merges: Vec<Vec<u32>> = [],
+    /// Each guard lists the providers that must all agree.
+    pub guards: Vec<Vec<u32>> = [],
+    pub providers: Vec<Provider> = [],
+    pub rests: Vec<Rest> = [],
+    pub scripts: Vec<File> = [],
+    pub protos: rpc.Registry,
+    pub certs: Vec<File> = [],
     pub types: Vec<Type>,
     pub type_at: Map<str, u32>,
     pub query: u32,
@@ -164,6 +319,9 @@ pub fn Type.field(t: Type, name: str) -> Option<view Field> {
     let .Some(i) = t.field_at.lookup(name) else { return .None }
     .Some(t.fields[i.to_u64()])
 }
+
+pub fn Kind.composite(k: Kind) -> bool { k is .Object || k is .Interface || k is .Union }
+pub fn Kind.abstract(k: Kind) -> bool { k is .Interface || k is .Union }
 
 pub fn Schema.ty_text(s: Schema, t: Ty) -> str {
     let out = ""
