@@ -37,6 +37,8 @@ struct Client {
     continued: bool = false,
     keep: bool = true,
     ended: bool = false,
+    /// The other side has closed. Data that came before the end is still to be read.
+    hangup: bool = false,
     /// The socket may hold more than was read.
     more: bool = false,
     deadline: u64 = 0,
@@ -146,7 +148,11 @@ fn Reactor.event(mut r: Reactor, s: schema.Schema, e: std.sys.PollEvent) needs {
         if at >= r.clients.len() { return }
         if r.clients[at].gen & 0x7fff_ffff != gen || r.clients[at].state is .Free { return }
         if e.writable && r.clients[at].state is .Writing { r.flush(i) }
-        if e.readable || e.hangup { r.clients[at].more = true; r.serve(s, i) }
+        if e.readable || e.hangup {
+            r.clients[at].more = true
+            if e.hangup { r.clients[at].hangup = true }
+            r.serve(s, i)
+        }
     } else {
         if at >= r.ups.len() { return }
         if r.ups[at].gen & 0x7fff_ffff != gen || r.ups[at].state is .Free { return }

@@ -37,7 +37,7 @@ fn Reactor.serve(mut r: Reactor, s: schema.Schema, i: u32) needs { std.sys.Net, 
             let before = r.clients[at].rx.len()
             let was_empty = before == 0
             match take(r.clients[at].raw, mut r.clients[at].rx, CHUNK) {
-                .Some(n) => if n < CHUNK { r.clients[at].more = false; r.clients[at].ended = false },
+                .Some(n) => if n < CHUNK && !r.clients[at].hangup { r.clients[at].more = false },
                 .Later => r.clients[at].more = false,
                 .End => { r.clients[at].more = false; r.clients[at].ended = true }
                 .Broken => { r.drop_client(i); return }
