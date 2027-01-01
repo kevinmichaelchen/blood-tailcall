@@ -1,0 +1,76 @@
+/// Sharing work between the event loops. While one loop waits for an upstream reply or carries out
+/// a query, the others can join instead of doing the same once more. The loops queue what they
+/// want to start and what they have finished, so that one round needs one lock.
+namespace server
+
+/// A piece of work in some loop: an execution (`op`) or an upstream request.
+@derive(Copy)
+struct Place { loop_id: u32, op: bool, slot: u32, gen: u32 }
+
+/// Work that may start once it is clear that no other loop is doing it.
+struct Ask { key: str, op: bool, slot: u32, gen: u32 }
+
+struct Result { status: u16, body: Vec<u8>, why: str }
+struct Told { key: str, result: Result }
+struct Parcel { to: Place, result: Result }
+
+/// `flights` holds the work in progress by name, with everyone in other loops who waits for it.
+fn Reactor.trade(mut r: Reactor, s: schema.Schema, me: u32, flights: std.sync.Mutex<Map<str, Vec<Place>>>, mail: Vec<std.sync.Channel<Parcel>>, wake: Vec<std.sys.Waker>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !r.asks.is_empty() || !r.told.is_empty() {
+        let asks = std.mem.replace(mut r.asks, [])
+        let told = std.mem.replace(mut r.told, [])
+        let (joined, waiting): (Vec<bool>, Vec<Vec<Place>>) = flights.with { mut t =>
+            let waiting: Vec<Vec<Place>> = []
+            for x in told { waiting.push(t.remove(x.key) ?? []) }
+            let joined: Vec<bool> = []
+            for a in asks {
+                let place = Place { loop_id: me, op: a.op, slot: a.slot, gen: a.gen }
+                let there = t.contains(a.key)
+                if there { let list = t.remove(a.key) ?? []; list.push(place); t.insert(a.key.clone(), list) } else { t.insert(a.key.clone(), []) }
+                joined.push(there)
+            }
+            (joined, waiting)
+        }
+        for i in 0..told.len() {
+            for to in waiting[i] {
+                let result = Result { status: told[i].result.status, body: told[i].result.body.clone(), why: told[i].result.why.clone() }
+                let _ = mail[to.loop_id.to_u64()].try_send(Parcel { to, result })
+                wake[to.loop_id.to_u64()].wake()
+            }
+        }
+        for i in 0..asks.len() { if !joined[i] { r.begin(s, asks[i]) } }
+        r.settle(s)
+    }
+}
+
+/// Starts work that is now known by its name to the other loops.
+priv fn Reactor.begin(mut r: Reactor, s: schema.Schema, a: Ask) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = a.slot.to_u64()
+    if a.op {
+        if r.jobs[at].live && r.jobs[at].gen == a.gen { r.jobs[at].owner = true; r.proceed(s, a.slot); return }
+    } else if r.fetches[at].live && r.fetches[at].gen == a.gen {
+        r.fetches[at].owner = true
+        let h = r.fetches[at].host
+        r.hosts[h.to_u64()].queue.push_back(a.slot)
+        r.pump(s, h)
+        return
+    }
+    // It was given up in the meantime. Others may have joined already.
+    r.told.push(Told { key: a.key.clone(), result: Result { status: 0, body: [], why: "The request took too long." } })
+}
+
+/// Takes what another loop has finished.
+fn Reactor.unpack(mut r: Reactor, s: schema.Schema, move p: Parcel) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Parcel { to, result } = move p
+    let Result { status, body, why } = move result
+    let at = to.slot.to_u64()
+    if !to.op {
+        if r.fetches[at].live && r.fetches[at].gen == to.gen { r.settle_fetch(to.slot, if why == "" { .Reply { status, body } } else { .Failed { why } }) }
+        return
+    }
+    if !r.jobs[at].live || r.jobs[at].gen != to.gen { return }
+    if why != "" { r.jobs[at].run.kill(why); r.complete(s, to.slot); return }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(body)
+    r.hand_out(s, to.slot, out)
+}

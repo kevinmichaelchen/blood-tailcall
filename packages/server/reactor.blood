@@ -1,5 +1,5 @@
-/// One event loop. It owns its connections, its upstream connections and its query plans, and
-/// shares nothing with the other loops but the list of addresses.
+/// One event loop. It owns its connections, its upstream connections and its query plans. With the
+/// other loops it shares the list of addresses, and the names of the work in progress.
 namespace server
 
 pub struct Limits {
@@ -51,6 +51,8 @@ struct Job {
     gen: u32 = 0,
     clients: Vec<(u32, u32)> = [],
     key: Option<str> = .None,
+    /// Other loops may wait for the result.
+    owner: bool = false,
     deadline: u64 = 0,
 }
 
@@ -66,6 +68,8 @@ struct Fetch {
     get: bool = true,
     waiters: Vec<Waiter> = [],
     key: Option<str> = .None,
+    /// Other loops may wait for the reply.
+    owner: bool = false,
     /// Addresses tried without success.
     tries: u64 = 0,
     retried: bool = false,
@@ -123,6 +127,8 @@ struct Reactor {
     /// Work that is done in a loop instead of by recursion.
     finished: std.VecDeque<Finished>,
     again: Vec<u32> = [],
+    asks: Vec<Ask> = [],
+    told: Vec<Told> = [],
     /// Request headers that the configuration can refer to or forwards.
     wanted: Vec<str> = [],
     now: u64 = 0,
@@ -215,23 +221,31 @@ fn Reactor.proceed(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net
 }
 
 fn Reactor.complete(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out = std.mem.replace(mut r.scratch, std.bytes.Bytes.new())
+    out.clear()
+    r.engine.write(s, r.jobs[j.to_u64()].run, mut out)
+    r.hand_out(s, j, out)
+    if out.cap() > 4_194_304 { out = std.bytes.Bytes.new() }
+    r.scratch = out
+}
+
+/// Ends an execution with an answer, which may come from another loop.
+fn Reactor.hand_out(mut r: Reactor, s: schema.Schema, j: u32, out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let at = j.to_u64()
     let run = std.mem.replace(mut r.jobs[at].run, engine.Run.none())
+    r.engine.finish(mut run)
     r.jobs[at].live = false
     r.jobs[at].gen += 1
     let clients = std.mem.replace(mut r.jobs[at].clients, [])
-    if std.mem.replace(mut r.jobs[at].key, .None) is .Some(k) { let _ = r.sharing.remove(k) }
+    if std.mem.replace(mut r.jobs[at].key, .None) is .Some(k) {
+        let _ = r.sharing.remove(k)
+        if std.mem.replace(mut r.jobs[at].owner, false) { r.told.push(Told { key: "q$k", result: Result { status: 200, body: out.view_of().to_vec(), why: "" } }) }
+    }
     r.free_jobs.push(j)
-    let out = std.mem.replace(mut r.scratch, std.bytes.Bytes.new())
-    out.clear()
-    r.engine.write(s, run, mut out)
-    r.engine.finish(mut run)
     for (c, gen) in clients {
         let k = c.to_u64()
         if r.clients[k].gen == gen && r.clients[k].state is .Waiting { r.respond(s, c, 200, "application/json", out) }
     }
-    if out.cap() > 4_194_304 { out = std.bytes.Bytes.new() }
-    r.scratch = out
 }
 
 /// Ends what has taken too long.

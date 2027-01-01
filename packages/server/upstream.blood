@@ -52,6 +52,7 @@ fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoi
     r.fetches[at].retried = false
     r.fetches[at].conn = NONE
     r.fetches[at].deadline = r.now + s.upstream.timeout_s * 1000
+    if r.fetches[at].key is .Some(k) { r.asks.push(Ask { key: "u$k", op: false, slot: f, gen: r.fetches[at].gen }); return }
     r.hosts[h.host.to_u64()].queue.push_back(f)
     r.pump(s, h.host)
 }
@@ -157,12 +158,22 @@ fn Reactor.drop_up(mut r: Reactor, u: u32) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Takes a request off the books and hands its outcome to everyone who waits for it.
-priv fn Reactor.settle_fetch(mut r: Reactor, f: u32, move outcome: Outcome) {
+fn Reactor.settle_fetch(mut r: Reactor, f: u32, move outcome: Outcome) {
     let at = f.to_u64()
     if !r.fetches[at].live { return }
     r.fetches[at].live = false
+    r.fetches[at].gen += 1
     r.fetches[at].conn = NONE
-    if std.mem.replace(mut r.fetches[at].key, .None) is .Some(k) { let _ = r.flying.remove(k) }
+    if std.mem.replace(mut r.fetches[at].key, .None) is .Some(k) {
+        let _ = r.flying.remove(k)
+        if std.mem.replace(mut r.fetches[at].owner, false) {
+            let result = match outcome {
+                .Reply { status, body } => Result { status, body: body.clone(), why: "" },
+                .Failed(why) => Result { status: 0, body: [], why: why.clone() },
+            }
+            r.told.push(Told { key: "u$k", result })
+        }
+    }
     if r.fetches[at].tx.cap() > 1_048_576 { r.fetches[at].tx = std.bytes.Bytes.new() }
     r.finished.push_back(Finished { waiters: std.mem.replace(mut r.fetches[at].waiters, []), outcome })
     r.free_fetches.push(f)

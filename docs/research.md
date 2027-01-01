@@ -9,7 +9,7 @@ Tailcall compiled `.graphql` files into a server. Directives said where each fie
 | Area | Features | In this project |
 |---|---|---|
 | Core | `@server`, `@upstream`, `@http`, GraphQL parsing and execution | First scope |
-| N+1 | One request per distinct URL, `batchKey` to merge many IDs into one request, `dedupe` to share requests in flight | First scope |
+| N+1 | `batchKey` to merge many IDs into one request, `dedupe` to share requests in flight | First scope |
 | Tooling | `check`, which validates the config and counts N+1 problems | First scope |
 | Constants | `@expr` | First scope, because their benchmark uses it |
 | Other sources | `@grpc`, `@graphQL`, `@call`, `@js` | Later |

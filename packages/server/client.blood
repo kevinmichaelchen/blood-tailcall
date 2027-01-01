@@ -158,12 +158,15 @@ priv fn Reactor.graphql(mut r: Reactor, s: schema.Schema, i: u32, move body: Vec
             let limit = if s.server.timeout_ms > 0 { s.server.timeout_ms } else { r.limits.request_ms }
             r.jobs[at].deadline = r.now + limit
             r.jobs[at].clients = [(i, gen)]
-            if !run.done() && r.engine.shareable(run) {
-                r.sharing.insert(key.clone(), j)
-                r.jobs[at].key = .Some(key)
-            }
+            let share = !run.done() && r.engine.shareable(run)
             r.jobs[at].run = run
             r.jobs[at].live = true
+            if share {
+                r.sharing.insert(key.clone(), j)
+                r.asks.push(Ask { key: "q$key", op: true, slot: j, gen: r.jobs[at].gen })
+                r.jobs[at].key = .Some(key)
+                return
+            }
             r.proceed(s, j)
         }
     }

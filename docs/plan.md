@@ -4,7 +4,7 @@
 
 ## Design
 
-One event loop per CPU core. Each loop owns its client connections, upstream connections and cached query plans, so loops share nothing and take no locks.
+One event loop per CPU core. Each loop owns its client connections, upstream connections and cached query plans. Loops share one table, behind a lock, with the names of the work in progress. It lets a loop join a `dedupe` request that another loop has already sent. Without it, ten loops made ten times the upstream calls and lost to Tailcall on N+1.
 
 | Package | Holds | Does no I/O |
 |---|---|---|
