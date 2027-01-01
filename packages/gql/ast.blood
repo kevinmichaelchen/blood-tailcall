@@ -1,0 +1,111 @@
+/// GraphQL syntax trees for queries and for schemas.
+namespace gql
+
+@derive(Copy, Eq, Show)
+pub struct Pos { pub line: u32, pub col: u32 }
+
+/// A type reference without its name. Level 0 is the outermost list, level `depth` the named type.
+/// Bit `i` of `nonnull` is set when level `i` has an exclamation mark.
+@derive(Copy, Eq, Show)
+pub struct Wrap { pub depth: u8 = 0, pub nonnull: u16 = 0 }
+
+pub const MAX_LISTS: u8 = 15
+
+@inline pub fn Wrap.required(w: Wrap) -> bool { w.nonnull & 1 == 1 }
+@inline pub fn Wrap.is_list(w: Wrap) -> bool { w.depth > 0 }
+@inline pub fn Wrap.item(w: Wrap) -> Wrap requires w.depth > 0 { Wrap { depth: w.depth - 1, nonnull: w.nonnull >> 1 } }
+@inline pub fn Wrap.nullable(w: Wrap) -> Wrap { Wrap { depth: w.depth, nonnull: w.nonnull & 0xfffe } }
+
+@derive(Eq)
+pub struct TypeRef { pub name: str, pub wrap: Wrap, pub pos: Pos }
+
+@derive(Eq)
+pub enum Value {
+    Null,
+    Bool { v: bool },
+    Int { text: str },
+    Float { text: str },
+    Str { text: str },
+    Enum { name: str },
+    Var { name: str },
+    List { items: Vec<Value> },
+    Object { fields: Vec<ObjField> },
+}
+
+@derive(Eq)
+pub struct ObjField { pub name: str, pub value: Value }
+
+pub struct Arg { pub name: str, pub value: Value, pub pos: Pos }
+pub struct Directive { pub name: str, pub args: Vec<Arg>, pub pos: Pos }
+
+pub struct Field {
+    pub alias: Option<str>,
+    pub name: str,
+    pub args: Vec<Arg>,
+    pub directives: Vec<Directive>,
+    /// An index into `Query.sets`.
+    pub sels: u32,
+    pub pos: Pos,
+}
+
+pub enum Selection {
+    /// An index into `Query.fields`.
+    Field { at: u32 },
+    Spread { name: str, directives: Vec<Directive>, pos: Pos },
+    Inline { on: Option<str>, directives: Vec<Directive>, sels: u32, pos: Pos },
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpKind { Query, Mutation, Subscription }
+
+pub struct VarDef { pub name: str, pub ty: TypeRef, pub default: Option<Value>, pub directives: Vec<Directive>, pub pos: Pos }
+
+pub struct Operation {
+    pub kind: OpKind,
+    pub name: Option<str>,
+    pub vars: Vec<VarDef>,
+    pub directives: Vec<Directive>,
+    pub sels: u32,
+    pub pos: Pos,
+}
+
+pub struct Fragment { pub name: str, pub on: str, pub directives: Vec<Directive>, pub sels: u32, pub pos: Pos }
+
+pub struct Query {
+    pub ops: Vec<Operation>,
+    pub frags: Vec<Fragment>,
+    /// Every field and every selection set, so that others can refer to them by number.
+    pub fields: Vec<Field>,
+    /// Set 0 is the empty one, which leaves have.
+    pub sets: Vec<Vec<Selection>>,
+}
+
+// Schema files.
+
+pub struct InputDef { pub name: str, pub ty: TypeRef, pub default: Option<Value>, pub desc: Option<str>, pub directives: Vec<Directive>, pub pos: Pos }
+pub struct FieldDef { pub name: str, pub args: Vec<InputDef>, pub ty: TypeRef, pub desc: Option<str>, pub directives: Vec<Directive>, pub pos: Pos }
+pub struct EnumDef { pub name: str, pub desc: Option<str>, pub directives: Vec<Directive>, pub pos: Pos }
+
+pub enum Body {
+    Scalar,
+    Object { implements: Vec<str>, fields: Vec<FieldDef> },
+    Interface { fields: Vec<FieldDef> },
+    Union { members: Vec<str> },
+    Enum { values: Vec<EnumDef> },
+    Input { fields: Vec<InputDef> },
+}
+
+pub struct TypeDef { pub name: str, pub desc: Option<str>, pub directives: Vec<Directive>, pub body: Body, pub extend: bool, pub pos: Pos }
+pub struct Root { pub kind: OpKind, pub name: str, pub pos: Pos }
+pub struct SchemaDef { pub directives: Vec<Directive>, pub roots: Vec<Root>, pub pos: Pos }
+
+pub struct Sdl { pub schemas: Vec<SchemaDef>, pub types: Vec<TypeDef> }
+
+pub struct Bad { pub msg: str, pub pos: Pos }
+
+@derive(Copy)
+pub struct Limits { pub depth: u64 = 64, pub tokens: u64 = 20_000 }
+
+pub fn OpKind.word(k: OpKind) -> str { match k { .Query => "query", .Mutation => "mutation", .Subscription => "subscription" } }
+
+pub fn find_arg(args: Vec<Arg>, name: str) -> Option<u64> { args.find_index({ a => a.name == name }) }

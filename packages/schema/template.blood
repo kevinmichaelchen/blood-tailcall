@@ -1,0 +1,205 @@
+namespace schema
+
+/// A piece of a mustache string: text, or the names between `{{` and `}}`.
+enum Piece { Text { s: str }, Path { names: Vec<str> } }
+
+priv fn is_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !(letter || (i > 0 && ((b >= '0' && b <= '9') || b == '_' || b == '-'))) { return false }
+    }
+    true
+}
+
+priv fn number(s: str) -> bool { std.num.parse_u64(s) catch { _ => return false }; true }
+
+/// `{{.a.b}}`, `{{a.b}}` and `{{ a.b }}` are expressions. Anything else is text.
+priv fn pieces(s: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let text = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let open = s.find_from("{{", at) ?? s.len()
+        text.push(s[at..open])
+        if open == s.len() { break }
+        let close = s.find_from("}}", open) ?? s.len()
+        let names: Vec<str> = []
+        let good = close < s.len()
+        if good {
+            let inner = s[open + 2..close].trim()
+            if inner.starts_with(".") { inner = inner[1..inner.len()].clone() }
+            for n in inner.split(".") {
+                let t = n.trim()
+                if !is_name(t) && !(names.len() > 0 && number(t)) { good = false }
+                names.push(t)
+            }
+        }
+        if good {
+            if text.len() > 0 { out.push(.Text { s: text }); text = "" }
+            out.push(.Path { names })
+            at = close + 2
+        } else {
+            text.push("{{")
+            at = open + 2
+        }
+    }
+    if text.len() > 0 { out.push(.Text { s: text }) }
+    out
+}
+
+/// What a template may refer to, for checking.
+struct Scope { parent: u32, args: Vec<Input> }
+
+fn Loader.template(mut l: Loader, s: str, how: How, scope: Scope, required: bool) -> Template needs { std.sys.Env } {
+    let out = Template { segs: [] }
+    l.append(mut out, s, how, scope, required)
+    out
+}
+
+priv fn push_lit(mut t: Template, s: str) {
+    if s.is_empty() { return }
+    let n = t.segs.len()
+    if n > 0 {
+        if t.segs[n - 1] is .Lit(text) {
+            let joined = "$text$s"
+            t.segs[n - 1] = .Lit { text: joined }
+            return
+        }
+    }
+    t.segs.push(.Lit { text: s.clone() })
+}
+
+priv fn json_escape(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    tape.push_escaped(mut b, s)
+    b.to_str() ?? ""
+}
+
+/// Adds `s` to `out`. `vars` and `env` are replaced now, everything else when a query runs.
+fn Loader.append(mut l: Loader, mut out: Template, s: str, how: How, scope: Scope, required: bool) needs { std.sys.Env } {
+    let fixed: How = if how is .Json || how is .JsonText { .Quoted } else { how }
+    for p in pieces(s) {
+        match p {
+            .Text(t) => push_lit(mut out, if fixed is .Quoted { json_escape(t) } else { t.clone() }),
+            .Path(names) => {
+                let root = names[0].clone()
+                let rest: Vec<str> = names.slice(1, names.len())
+                let now: Option<str> = .None
+                match root {
+                    "vars" => {
+                        if rest.len() == 1 { for v in l.server.vars { if v.key == rest[0] { now = .Some(v.value.clone()) } } }
+                        if now is .None { l.fault("server variable '${std.text.join(rest, ".")}' is not defined"); continue }
+                    }
+                    "env" => {
+                        if rest.len() == 1 { now = std.sys.Env.var(rest[0]) }
+                        if now is .None { l.fault("environment variable '${std.text.join(rest, ".")}' is not set"); continue }
+                    }
+                    "headers" => {
+                        if rest.len() != 1 { l.fault("expected one header name after 'headers'"); continue }
+                        out.segs.push(.Expr { of: .Headers, path: [std.text.ascii_lower_str(rest[0])], how })
+                        continue
+                    }
+                    "args" => {
+                        if rest.is_empty() { l.fault("expected an argument name after 'args'"); continue }
+                        l.check_args(rest, scope, required)
+                        out.segs.push(.Expr { of: .Args, path: rest, how })
+                        continue
+                    }
+                    "value" => {
+                        if rest.is_empty() { l.fault("expected a field name after 'value'"); continue }
+                        l.check_value(rest, scope.parent)
+                        out.segs.push(.Expr { of: .Value, path: rest, how })
+                        continue
+                    }
+                    _ => { l.fault("unknown template variable '$root'"); continue }
+                }
+                if now is .Some(v) { push_lit(mut out, if fixed is .Quoted { json_escape(v) } else { v }) }
+            }
+        }
+    }
+}
+
+fn Loader.check_args(mut l: Loader, path: Vec<str>, scope: Scope, required: bool) {
+    let .Some(i) = scope.args.find_index({ a => a.name == path[0] }) else {
+        l.fault("no argument '${path[0]}' found")
+        return
+    }
+    let ty = scope.args[i].ty
+    let optional = scope.args[i].default is .Some(_)
+    for k in 1..path.len() {
+        if required && !ty.wrap.required() && !optional { l.fault("argument '${path[k - 1]}' is a nullable type"); return }
+        let t = l.types[ty.base.to_u64()]
+        if !(t.kind is .Input) { if t.scalar is .Any && t.kind is .Scalar { return }; l.fault("no argument '${std.text.join(path, ".")}' found"); return }
+        let .Some(j) = t.inputs.find_index({ f => f.name == path[k] }) else {
+            l.fault("no argument '${std.text.join(path, ".")}' found")
+            return
+        }
+        let next = t.inputs[j].ty
+        let has_default = t.inputs[j].default is .Some(_)
+        ty = next
+        optional = has_default
+    }
+    if required && !ty.wrap.required() && !optional { l.fault("argument '${path[path.len() - 1]}' is a nullable type") }
+}
+
+fn Loader.check_value(mut l: Loader, path: Vec<str>, parent: u32) {
+    let at = parent
+    for name in path {
+        let t = l.types[at.to_u64()]
+        if t.kind is .Scalar && t.scalar is .Any { return }
+        let .Some(i) = t.field_at.lookup(name) else {
+            if number(name) { continue }
+            l.fault("no value '${std.text.join(path, ".")}' found")
+            return
+        }
+        at = t.fields[i.to_u64()].ty.base
+    }
+}
+
+/// Turns a value from a config into a JSON template, for `body` and for `@expr`.
+fn Loader.json_template(mut l: Loader, v: gql.Value, whole: How, scope: Scope) -> Template needs { std.sys.Env } {
+    let out = Template { segs: [] }
+    l.push_json(mut out, v, whole, scope)
+    out
+}
+
+fn Loader.push_json(mut l: Loader, mut out: Template, v: gql.Value, whole: How, scope: Scope) needs { std.sys.Env } {
+    match v {
+        .Null => push_lit(mut out, "null"),
+        .Bool(v) => push_lit(mut out, if v { "true" } else { "false" }),
+        .Int(text) | .Float(text) => push_lit(mut out, text),
+        .Enum(name) | .Var(name) => push_lit(mut out, "\"${json_escape(name)}\""),
+        .Str(text) => {
+            let ps = pieces(text)
+            if ps.len() == 1 && ps[0] is .Path(_) {
+                // `vars` and `env` are text, and everything else keeps its own kind.
+                let one = l.template(text, whole, scope, false)
+                if one.is_const() { push_lit(mut out, "\"${one.text()}\"") }
+                else { for s in move one.segs { out.segs.push(s) } }
+            } else {
+                push_lit(mut out, "\"")
+                l.append(mut out, text, .Quoted, scope, false)
+                push_lit(mut out, "\"")
+            }
+        }
+        .List(items) => {
+            push_lit(mut out, "[")
+            let first = true
+            for x in items { if !first { push_lit(mut out, ",") }; first = false; l.push_json(mut out, x, whole, scope) }
+            push_lit(mut out, "]")
+        }
+        .Object(fields) => {
+            push_lit(mut out, "{")
+            let first = true
+            for f in fields {
+                if !first { push_lit(mut out, ",") }
+                first = false
+                push_lit(mut out, "\"${json_escape(f.name)}\":")
+                l.push_json(mut out, f.value, whole, scope)
+            }
+            push_lit(mut out, "}")
+        }
+    }
+}

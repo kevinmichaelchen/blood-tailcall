@@ -1,0 +1,193 @@
+/// Introspection: the types of the introspection system, and the schema described as JSON.
+namespace schema
+
+priv const META: str = """
+type __Schema { description: String types: [__Type!]! queryType: __Type! mutationType: __Type subscriptionType: __Type directives: [__Directive!]! }
+type __Type { kind: __TypeKind! name: String description: String specifiedByURL: String fields(includeDeprecated: Boolean = false): [__Field!] interfaces: [__Type!] possibleTypes: [__Type!] enumValues(includeDeprecated: Boolean = false): [__EnumValue!] inputFields(includeDeprecated: Boolean = false): [__InputValue!] ofType: __Type isOneOf: Boolean }
+type __Field { name: String! description: String args(includeDeprecated: Boolean = false): [__InputValue!]! type: __Type! isDeprecated: Boolean! deprecationReason: String }
+type __InputValue { name: String! description: String type: __Type! defaultValue: String isDeprecated: Boolean! deprecationReason: String }
+type __EnumValue { name: String! description: String isDeprecated: Boolean! deprecationReason: String }
+type __Directive { name: String! description: String isRepeatable: Boolean! locations: [__DirectiveLocation!]! args(includeDeprecated: Boolean = false): [__InputValue!]! }
+enum __TypeKind { SCALAR OBJECT INTERFACE UNION ENUM INPUT_OBJECT LIST NON_NULL }
+enum __DirectiveLocation { QUERY MUTATION SUBSCRIPTION FIELD FRAGMENT_DEFINITION FRAGMENT_SPREAD INLINE_FRAGMENT VARIABLE_DEFINITION SCHEMA SCALAR OBJECT FIELD_DEFINITION ARGUMENT_DEFINITION INTERFACE UNION ENUM ENUM_VALUE INPUT_OBJECT INPUT_FIELD_DEFINITION }
+"""
+
+/// A type is stored once. Everywhere else `{"@t":N}` stands for entry N of `types`.
+pub const TYPE_LINK: str = "@t"
+
+fn Loader.declare_meta(mut l: Loader) {
+    let sdl = try { gql.parse_sdl(META)? } catch { _ => return }
+    for d in sdl.types {
+        let kind: Kind = if d.body is .Enum(_) { .Enum } else { .Object }
+        l.add(Type { name: d.name.clone(), desc: .None, kind, field_at: Map.new(), meta: true })
+    }
+    let hold = l.at.clone()
+    let before = l.faults.len()
+    for d in sdl.types { l.fill(d) }
+    // `fill` reports the reserved names of this part too. They are meant to be there.
+    l.faults.truncate(before)
+    l.at = hold
+}
+
+fn Loader.meta_fields(l: Loader) -> Vec<Field> {
+    let nonnull = gql.Wrap { depth: 0, nonnull: 1 }
+    let schema_ty = l.type_at.lookup("__Schema") ?? 0
+    let type_ty = l.type_at.lookup("__Type") ?? 0
+    let string = l.type_at.lookup("String") ?? 0
+    [
+        Field { name: "__schema", desc: .None, args: [], ty: Ty { base: schema_ty, wrap: nonnull }, source: .MetaSchema, deprecated: .None },
+        Field {
+            name: "__type", desc: .None,
+            args: [Input { name: "name", desc: .None, ty: Ty { base: string, wrap: nonnull }, default: .None }],
+            ty: Ty { base: type_ty, wrap: gql.Wrap {} }, source: .MetaType, deprecated: .None,
+        },
+    ]
+}
+
+priv fn push_opt(mut o: std.bytes.Bytes, s: Option<str>) {
+    if s is .Some(t) { tape.push_string(mut o, t) } else { o.push_str("null") }
+}
+
+priv fn push_deprecated(mut o: std.bytes.Bytes, why: Option<str>) {
+    o.push_str(",\"isDeprecated\":")
+    o.push_str(if why is .Some(_) { "true" } else { "false" })
+    o.push_str(",\"deprecationReason\":")
+    push_opt(mut o, why)
+}
+
+priv fn push_ty(mut o: std.bytes.Bytes, t: Ty) {
+    if t.wrap.required() {
+        o.push_str("{\"kind\":\"NON_NULL\",\"ofType\":")
+        push_ty(mut o, Ty { base: t.base, wrap: t.wrap.nullable() })
+        o.push_byte('}')
+    } else if t.wrap.is_list() {
+        o.push_str("{\"kind\":\"LIST\",\"ofType\":")
+        push_ty(mut o, Ty { base: t.base, wrap: t.wrap.item() })
+        o.push_byte('}')
+    } else {
+        o.push_str("{\"@t\":")
+        o.push_u64(t.base.to_u64())
+        o.push_byte('}')
+    }
+}
+
+/// A value in GraphQL syntax.
+pub fn push_value(mut o: std.bytes.Bytes, v: gql.Value) {
+    match v {
+        .Null => o.push_str("null"),
+        .Bool(v) => o.push_str(if v { "true" } else { "false" }),
+        .Int(text) | .Float(text) => o.push_str(text),
+        .Enum(name) => o.push_str(name),
+        .Var(name) => { o.push_byte('$'); o.push_str(name) }
+        .Str(text) => tape.push_string(mut o, text),
+        .List(items) => {
+            o.push_byte('[')
+            let first = true
+            for x in items { if !first { o.push_str(", ") }; first = false; push_value(mut o, x) }
+            o.push_byte(']')
+        }
+        .Object(fields) => {
+            o.push_byte('{')
+            let first = true
+            for f in fields { if !first { o.push_str(", ") }; first = false; o.push_str(f.name); o.push_str(": "); push_value(mut o, f.value) }
+            o.push_byte('}')
+        }
+    }
+}
+
+priv fn push_inputs(mut o: std.bytes.Bytes, list: Vec<Input>) {
+    o.push_byte('[')
+    let first = true
+    for a in list {
+        if !first { o.push_byte(',') }
+        first = false
+        o.push_str("{\"name\":")
+        tape.push_string(mut o, a.name)
+        o.push_str(",\"description\":")
+        push_opt(mut o, a.desc)
+        o.push_str(",\"type\":")
+        push_ty(mut o, a.ty)
+        o.push_str(",\"defaultValue\":")
+        if a.default is .Some(v) {
+            let text = std.bytes.Bytes.new()
+            push_value(mut text, v)
+            tape.push_string(mut o, text)
+        } else { o.push_str("null") }
+        push_deprecated(mut o, .None)
+        o.push_byte('}')
+    }
+    o.push_byte(']')
+}
+
+/// The answer to every introspection query: `{"schema": .., "types": [..]}`.
+pub fn Schema.describe(s: Schema) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    let boolean = s.find("Boolean") ?? 0
+    let string = s.find("String") ?? 0
+    o.push_str("{\"schema\":{\"description\":null,\"subscriptionType\":null,\"queryType\":{\"@t\":")
+    o.push_u64(s.query.to_u64())
+    o.push_str("},\"mutationType\":")
+    if s.mutation is .Some(m) { o.push_str("{\"@t\":"); o.push_u64(m.to_u64()); o.push_byte('}') } else { o.push_str("null") }
+    o.push_str(",\"types\":[")
+    for i in 0..s.types.len() { if i > 0 { o.push_byte(',') }; o.push_str("{\"@t\":"); o.push_u64(i); o.push_byte('}') }
+    o.push_str("],\"directives\":[")
+    let cond: Vec<Input> = [Input { name: "if", desc: .None, ty: Ty { base: boolean, wrap: gql.Wrap { depth: 0, nonnull: 1 } }, default: .None }]
+    for name in ["skip", "include"] {
+        o.push_str("{\"name\":\"")
+        o.push_str(name)
+        o.push_str("\",\"description\":null,\"isRepeatable\":false,\"locations\":[\"FIELD\",\"FRAGMENT_SPREAD\",\"INLINE_FRAGMENT\"],\"args\":")
+        push_inputs(mut o, cond)
+        o.push_str("},")
+    }
+    o.push_str("{\"name\":\"deprecated\",\"description\":null,\"isRepeatable\":false,\"locations\":[\"FIELD_DEFINITION\",\"ARGUMENT_DEFINITION\",\"INPUT_FIELD_DEFINITION\",\"ENUM_VALUE\"],\"args\":")
+    push_inputs(mut o, [Input { name: "reason", desc: .None, ty: Ty { base: string, wrap: gql.Wrap {} }, default: .Some(gql.Value.Str { text: "No longer supported" }) }])
+    o.push_str("}]},\"types\":[")
+    for i in 0..s.types.len() {
+        let t = s.types[i]
+        if i > 0 { o.push_byte(',') }
+        o.push_str("{\"kind\":\"")
+        o.push_str(match t.kind { .Scalar => "SCALAR", .Object => "OBJECT", .Enum => "ENUM", .Input => "INPUT_OBJECT" })
+        o.push_str("\",\"name\":")
+        tape.push_string(mut o, t.name)
+        o.push_str(",\"description\":")
+        push_opt(mut o, t.desc)
+        if t.kind is .Object {
+            o.push_str(",\"interfaces\":[],\"fields\":[")
+            let first = true
+            for f in t.fields {
+                if !first { o.push_byte(',') }
+                first = false
+                o.push_str("{\"name\":")
+                tape.push_string(mut o, f.name)
+                o.push_str(",\"description\":")
+                push_opt(mut o, f.desc)
+                o.push_str(",\"args\":")
+                push_inputs(mut o, f.args)
+                o.push_str(",\"type\":")
+                push_ty(mut o, f.ty)
+                push_deprecated(mut o, f.deprecated)
+                o.push_byte('}')
+            }
+            o.push_byte(']')
+        }
+        if t.kind is .Input { o.push_str(",\"isOneOf\":false,\"inputFields\":"); push_inputs(mut o, t.inputs) }
+        if t.kind is .Enum {
+            o.push_str(",\"enumValues\":[")
+            let first = true
+            for v in t.values {
+                if !first { o.push_byte(',') }
+                first = false
+                o.push_str("{\"name\":")
+                tape.push_string(mut o, v.name)
+                o.push_str(",\"description\":")
+                push_opt(mut o, v.desc)
+                push_deprecated(mut o, v.deprecated)
+                o.push_byte('}')
+            }
+            o.push_byte(']')
+        }
+        o.push_byte('}')
+    }
+    o.push_str("]}")
+    std.bytes.Bytes.into_vec(move o)
+}

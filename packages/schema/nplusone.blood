@@ -1,0 +1,35 @@
+namespace schema
+
+/// The shortest queries that make one upstream request per list item, each as a list of field names.
+/// `@http(batchKey: ..)` and constants make none.
+pub fn Schema.n_plus_one(s: Schema) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let path: Vec<str> = []
+    let open: Vec<(u32, bool)> = []
+    visit(s, s.query, false, mut path, mut open, mut out)
+    out
+}
+
+/// Every path is worth showing once, and a schema can have more paths than anyone would read.
+pub const MAX_PATHS: u64 = 1000
+
+priv fn visit(s: Schema, at: u32, in_list: bool, mut path: Vec<str>, mut open: Vec<(u32, bool)>, mut out: Vec<Vec<str>>) {
+    if open.contains((at, in_list)) || open.len() > 64 { return }
+    open.push((at, in_list))
+    for f in s.types[at.to_u64()].fields {
+        if out.len() >= MAX_PATHS { break }
+        let calls = if f.source is .Http(i) { s.https[i.to_u64()].batch is .None } else { false }
+        path.push(f.name.clone())
+        if in_list && calls { out.push(path.clone()) }
+        else { visit(s, f.ty.base, in_list || f.ty.wrap.is_list(), mut path, mut open, mut out) }
+        path.truncate(path.len() - 1)
+    }
+    open.truncate(open.len() - 1)
+}
+
+pub fn as_query(path: Vec<str>) -> str {
+    let out = "query"
+    for p in path { out.push(" { $p") }
+    for _ in path { out.push(" }") }
+    out
+}

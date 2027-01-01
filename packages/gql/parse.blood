@@ -1,0 +1,539 @@
+namespace gql
+
+@derive(Copy, Eq)
+priv enum Tok { Eof, Name, Int, Float, Str, Block, Punct, Dots }
+
+/// A token is a range of the source. `p` is the character of a `Punct`.
+priv struct Parser {
+    src: [u8],
+    at: u64 = 0,
+    line: u32 = 1,
+    line_start: u64 = 0,
+    tok: Tok = .Eof,
+    start: u64 = 0,
+    end: u64 = 0,
+    pos: Pos = Pos { line: 1, col: 1 },
+    left: u64,
+    depth: u64 = 0,
+    max_depth: u64,
+    fields: Vec<Field> = [],
+    sets: Vec<Vec<Selection>> = [[]],
+}
+
+priv fn name_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn Parser.bad(p: Parser, msg: str) -> Bad { Bad { msg: msg.clone(), pos: p.pos } }
+
+priv fn Parser.new(src: [u8], limits: Limits) -> Parser fails { Bad } {
+    std.bytes.validate_utf8(src) catch { _ => fail Bad { msg: "Syntax Error: the document is not valid UTF-8", pos: Pos { line: 1, col: 1 } } }
+    let p = Parser { src, left: limits.tokens, max_depth: limits.depth }
+    p.next()?
+    p
+}
+
+/// Reads the next token into the parser.
+priv fn Parser.next(mut p: Parser) fails { Bad } {
+    let s = p.src
+    let n = s.len()
+    while p.at < n {
+        let b = s[p.at]
+        if b == ' ' || b == '\t' || b == ',' { p.at += 1 }
+        else if b == '\n' { p.at += 1; p.line += 1; p.line_start = p.at }
+        else if b == '\r' {
+            p.at += 1
+            if p.at < n && s[p.at] == '\n' { p.at += 1 }
+            p.line += 1
+            p.line_start = p.at
+        }
+        else if b == '#' { while p.at < n && s[p.at] != '\n' && s[p.at] != '\r' { p.at += 1 } }
+        else if b == 0xef && p.at + 2 < n && s[p.at + 1] == 0xbb && s[p.at + 2] == 0xbf { p.at += 3 }
+        else { break }
+    }
+    p.start = p.at
+    p.pos = Pos { line: p.line, col: (p.at - p.line_start + 1).to_u32() }
+    if p.at >= n { p.tok = .Eof; p.end = n; return }
+    if p.left == 0 { fail p.bad("Syntax Error: the document has too many tokens") }
+    p.left -= 1
+    let b = s[p.at]
+    if name_start(b) {
+        while p.at < n && (name_start(s[p.at]) || digit(s[p.at])) { p.at += 1 }
+        p.tok = .Name
+    } else if b == '"' {
+        if p.at + 2 < n && s[p.at + 1] == '"' && s[p.at + 2] == '"' {
+            p.tok = .Block
+            p.at += 3
+            while true {
+                if p.at >= n { fail p.bad("Syntax Error: unterminated string") }
+                if s[p.at] == 92 && p.at + 3 < n && s[p.at + 1] == '"' && s[p.at + 2] == '"' && s[p.at + 3] == '"' { p.at += 4; continue }
+                if s[p.at] == '"' && p.at + 2 < n && s[p.at + 1] == '"' && s[p.at + 2] == '"' { p.at += 3; break }
+                if s[p.at] == '\n' { p.line += 1; p.line_start = p.at + 1 }
+                p.at += 1
+            }
+        } else {
+            p.tok = .Str
+            p.at += 1
+            while true {
+                if p.at >= n || s[p.at] == '\n' || s[p.at] == '\r' { fail p.bad("Syntax Error: unterminated string") }
+                if s[p.at] == 92 { p.at += 2; continue }
+                p.at += 1
+                if s[p.at - 1] == '"' { break }
+            }
+        }
+    } else if b == '-' || digit(b) {
+        p.tok = .Int
+        if b == '-' { p.at += 1 }
+        let d = p.at
+        while p.at < n && digit(s[p.at]) { p.at += 1 }
+        if p.at == d || (s[d] == '0' && p.at > d + 1) { fail p.bad("Syntax Error: invalid number") }
+        if p.at < n && s[p.at] == '.' {
+            p.tok = .Float
+            p.at += 1
+            let f = p.at
+            while p.at < n && digit(s[p.at]) { p.at += 1 }
+            if p.at == f { fail p.bad("Syntax Error: invalid number") }
+        }
+        if p.at < n && (s[p.at] == 'e' || s[p.at] == 'E') {
+            p.tok = .Float
+            p.at += 1
+            if p.at < n && (s[p.at] == '+' || s[p.at] == '-') { p.at += 1 }
+            let f = p.at
+            while p.at < n && digit(s[p.at]) { p.at += 1 }
+            if p.at == f { fail p.bad("Syntax Error: invalid number") }
+        }
+        if p.at < n && (name_start(s[p.at]) || s[p.at] == '.') { fail p.bad("Syntax Error: invalid number") }
+    } else if b == '.' {
+        if p.at + 2 >= n || s[p.at + 1] != '.' || s[p.at + 2] != '.' { fail p.bad("Syntax Error: unexpected character") }
+        p.at += 3
+        p.tok = .Dots
+    } else if b == '{' || b == '}' || b == '(' || b == ')' || b == '[' || b == ']' || b == ':' || b == '!' || b == '$' || b == '@' || b == '=' || b == '|' || b == '&' {
+        p.at += 1
+        p.tok = .Punct
+    } else {
+        fail p.bad("Syntax Error: unexpected character")
+    }
+    p.end = p.at
+}
+
+priv fn Parser.text(p: Parser) -> str { std.text.from_utf8_lossy(p.src[p.start..p.end]) }
+
+priv fn Parser.is(p: Parser, c: u8) -> bool { p.tok is .Punct && p.src[p.start] == c }
+
+priv fn Parser.is_word(p: Parser, w: str) -> bool {
+    p.tok is .Name && std.bytes.cmp(p.src[p.start..p.end], w) is .Equal
+}
+
+priv fn Parser.unexpected(p: Parser, want: str) -> Bad {
+    let got = if p.tok is .Eof { "the end of the document" } else if p.end - p.start > 40 { "this" } else { "\"${p.text()}\"" }
+    Bad { msg: "Syntax Error: expected $want, found $got", pos: p.pos }
+}
+
+/// Steps over `c` if it is next.
+priv fn Parser.eat(mut p: Parser, c: u8) -> bool fails { Bad } {
+    if !p.is(c) { return false }
+    p.next()?
+    true
+}
+
+priv fn Parser.need(mut p: Parser, c: u8) fails { Bad } {
+    if !p.eat(c)? {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(c)
+        fail p.unexpected("\"${b.to_str() ?? "?"}\"")
+    }
+}
+
+priv fn Parser.name(mut p: Parser) -> str fails { Bad } {
+    if !(p.tok is .Name) { fail p.unexpected("a name") }
+    let t = p.text()
+    p.next()?
+    t
+}
+
+priv fn Parser.enter(mut p: Parser) fails { Bad } {
+    if p.depth >= p.max_depth { fail p.bad("Syntax Error: the document is nested too deeply") }
+    p.depth += 1
+}
+
+priv fn string_text(p: Parser) -> str fails { Bad } {
+    let raw = p.src[p.start..p.end]
+    if p.tok is .Block { return block_text(raw[3..raw.len() - 3]) }
+    let inner = raw[1..raw.len() - 1]
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    let at: u64 = 0
+    while at < inner.len() {
+        let b = inner[at]
+        if b != 92 { out.push_byte(b); at += 1; continue }
+        let e = inner[at + 1]
+        at += 2
+        match e {
+            'n' => out.push_byte(10),
+            't' => out.push_byte(9),
+            'r' => out.push_byte(13),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            '"' | '/' => out.push_byte(e),
+            'u' => {
+                let .Some(c) = code(inner, mut at) else { fail p.bad("Syntax Error: invalid Unicode escape") }
+                if c >= 0xd800 && c < 0xdc00 && at + 1 < inner.len() && inner[at] == 92 && inner[at + 1] == 'u' {
+                    at += 2
+                    let low = code(inner, mut at) ?? 0
+                    if low < 0xdc00 || low > 0xdfff { fail p.bad("Syntax Error: invalid Unicode escape") }
+                    c = 0x10000 + (c - 0xd800) * 1024 + (low - 0xdc00)
+                }
+                if (c >= 0xd800 && c < 0xe000) || c > 0x10ffff { fail p.bad("Syntax Error: invalid Unicode escape") }
+                let _ = out.push_scalar(c)
+            }
+            _ => {
+                if e != 92 { fail p.bad("Syntax Error: invalid escape in string") }
+                out.push_byte(92)
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hex(b: u8) -> Option<u32> {
+    if digit(b) { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a').to_u32() + 10) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A').to_u32() + 10) }
+    else { .None }
+}
+
+/// `XXXX` or `{X...}` after a `\u`.
+priv fn code(s: [u8], mut at: u64) -> Option<u32> {
+    let v: u32 = 0
+    if at < s.len() && s[at] == '{' {
+        at += 1
+        let digits: u64 = 0
+        while at < s.len() && s[at] != '}' {
+            let .Some(h) = hex(s[at]) else { return .None }
+            if digits >= 6 { return .None }
+            v = v * 16 + h
+            digits += 1
+            at += 1
+        }
+        if at >= s.len() || digits == 0 { return .None }
+        at += 1
+        return .Some(v)
+    }
+    if s.len() - at < 4 { return .None }
+    for _ in 0..4 {
+        let .Some(h) = hex(s[at]) else { return .None }
+        v = v * 16 + h
+        at += 1
+    }
+    .Some(v)
+}
+
+/// Removes the common indent and the blank lines at both ends, as the specification asks.
+priv fn block_text(raw: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(raw).replace("\\\"\"\"", "\"\"\"").replace("\r\n", "\n").replace("\r", "\n")
+    let lines = text.split("\n")
+    let common: Option<u64> = .None
+    for i in 1..std.num.max(lines.len(), 1) {
+        let lead = indent(lines[i])
+        if lead < lines[i].len() && (common is .None || lead < (common ?? 0)) { common = .Some(lead) }
+    }
+    let cut = common ?? 0
+    let kept: Vec<str> = []
+    let first = true
+    for l in lines {
+        kept.push(if first || l.len() <= cut { if first { l.clone() } else { "" } } else { l[cut..l.len()].clone() })
+        first = false
+    }
+    let from: u64 = 0
+    let to = kept.len()
+    while from < to && indent(kept[from]) == kept[from].len() { from += 1 }
+    while to > from && indent(kept[to - 1]) == kept[to - 1].len() { to -= 1 }
+    let out = ""
+    for i in from..to {
+        if i > from { out.push("\n") }
+        out.push(kept[i])
+    }
+    out
+}
+
+priv fn indent(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn Parser.value(mut p: Parser, constant: bool) -> Value fails { Bad } {
+    match p.tok {
+        .Int => { let t = p.text(); p.next()?; .Int { text: t } }
+        .Float => { let t = p.text(); p.next()?; .Float { text: t } }
+        .Str | .Block => { let t = string_text(p)?; p.next()?; .Str { text: t } }
+        .Name => {
+            let t = p.text()
+            p.next()?
+            match t { "null" => .Null, "true" => .Bool { v: true }, "false" => .Bool { v: false }, _ => .Enum { name: t } }
+        }
+        .Punct => {
+            if p.is('$') {
+                if constant { fail p.bad("Syntax Error: a variable is not allowed here") }
+                p.next()?
+                return .Var { name: p.name()? }
+            }
+            if p.is('[') {
+                p.enter()?
+                p.next()?
+                let items: Vec<Value> = []
+                while !p.eat(']')? { items.push(p.value(constant)?) }
+                p.depth -= 1
+                return .List { items }
+            }
+            if p.is('{') {
+                p.enter()?
+                p.next()?
+                let fields: Vec<ObjField> = []
+                while !p.eat('}')? {
+                    // Tailcall configs may quote the names in `body` and `headers`.
+                    let name = if p.tok is .Str && constant { let t = string_text(p)?; p.next()?; t } else { p.name()? }
+                    p.need(':')?
+                    fields.push(ObjField { name, value: p.value(constant)? })
+                }
+                p.depth -= 1
+                return .Object { fields }
+            }
+            fail p.unexpected("a value")
+        }
+        _ => fail p.unexpected("a value"),
+    }
+}
+
+priv fn Parser.args(mut p: Parser, constant: bool) -> Vec<Arg> fails { Bad } {
+    let out: Vec<Arg> = []
+    if !p.eat('(')? { return out }
+    while true {
+        let pos = p.pos
+        let name = p.name()?
+        p.need(':')?
+        out.push(Arg { name, value: p.value(constant)?, pos })
+        if p.eat(')')? { return out }
+    }
+    out
+}
+
+priv fn Parser.directives(mut p: Parser, constant: bool) -> Vec<Directive> fails { Bad } {
+    let out: Vec<Directive> = []
+    while p.is('@') {
+        let pos = p.pos
+        p.next()?
+        out.push(Directive { name: p.name()?, args: p.args(constant)?, pos })
+    }
+    out
+}
+
+priv fn Parser.type_ref(mut p: Parser) -> TypeRef fails { Bad } {
+    let pos = p.pos
+    let depth: u8 = 0
+    while p.is('[') {
+        if depth == MAX_LISTS { fail p.bad("Syntax Error: too many nested lists") }
+        depth += 1
+        p.next()?
+    }
+    let name = p.name()?
+    let nonnull: u16 = 0
+    if p.eat('!')? { nonnull = 1u16 << depth.to_u16() }
+    let level = depth
+    while level > 0 {
+        level -= 1
+        p.need(']')?
+        if p.eat('!')? { nonnull = nonnull | (1u16 << level.to_u16()) }
+    }
+    TypeRef { name, wrap: Wrap { depth, nonnull }, pos }
+}
+
+/// Parses a selection set and returns its number.
+priv fn Parser.selections(mut p: Parser) -> u32 fails { Bad } {
+    p.enter()?
+    p.need('{')?
+    let out: Vec<Selection> = []
+    while true {
+        out.push(p.selection()?)
+        if p.eat('}')? { break }
+    }
+    p.depth -= 1
+    p.sets.push(out)
+    p.sets.len().to_u32() - 1
+}
+
+priv fn Parser.selection(mut p: Parser) -> Selection fails { Bad } {
+    let pos = p.pos
+    if p.tok is .Dots {
+        p.next()?
+        if p.tok is .Name && !p.is_word("on") {
+            return .Spread { name: p.name()?, directives: p.directives(false)?, pos }
+        }
+        let on: Option<str> = .None
+        if p.is_word("on") { p.next()?; on = .Some(p.name()?) }
+        return .Inline { on, directives: p.directives(false)?, sels: p.selections()?, pos }
+    }
+    let name = p.name()?
+    let alias: Option<str> = .None
+    if p.eat(':')? { alias = .Some(name); name = p.name()? }
+    let args = p.args(false)?
+    let directives = p.directives(false)?
+    let sels: u32 = if p.is('{') { p.selections()? } else { 0 }
+    p.fields.push(Field { alias, name, args, directives, sels, pos })
+    .Field { at: p.fields.len().to_u32() - 1 }
+}
+
+priv fn Parser.op_kind(p: Parser) -> Option<OpKind> {
+    if p.is_word("query") { .Some(.Query) } else if p.is_word("mutation") { .Some(.Mutation) }
+    else if p.is_word("subscription") { .Some(.Subscription) } else { .None }
+}
+
+/// Parses a query document.
+pub fn parse_query(src: [u8], limits: Limits) -> Query fails { Bad } {
+    let p = Parser.new(src, limits)?
+    let q = Query { ops: [], frags: [], fields: [], sets: [] }
+    while !(p.tok is .Eof) {
+        let pos = p.pos
+        if p.is('{') {
+            q.ops.push(Operation { kind: .Query, name: .None, vars: [], directives: [], sels: p.selections()?, pos })
+        } else if p.is_word("fragment") {
+            p.next()?
+            if p.is_word("on") { fail p.unexpected("a fragment name") }
+            let name = p.name()?
+            if !p.is_word("on") { fail p.unexpected("\"on\"") }
+            p.next()?
+            q.frags.push(Fragment { name, on: p.name()?, directives: p.directives(false)?, sels: p.selections()?, pos })
+        } else if p.op_kind() is .Some(kind) {
+            p.next()?
+            let name: Option<str> = if p.tok is .Name { .Some(p.name()?) } else { .None }
+            let vars: Vec<VarDef> = []
+            if p.eat('(')? {
+                while true {
+                    let vp = p.pos
+                    p.need('$')?
+                    let vn = p.name()?
+                    p.need(':')?
+                    let ty = p.type_ref()?
+                    let default: Option<Value> = if p.eat('=')? { .Some(p.value(true)?) } else { .None }
+                    vars.push(VarDef { name: vn, ty, default, directives: p.directives(true)?, pos: vp })
+                    if p.eat(')')? { break }
+                }
+            }
+            q.ops.push(Operation { kind, name, vars, directives: p.directives(false)?, sels: p.selections()?, pos })
+        } else {
+            fail p.unexpected("an operation or a fragment")
+        }
+    }
+    if q.ops.is_empty() && q.frags.is_empty() { fail p.unexpected("an operation") }
+    q.fields = std.mem.replace(mut p.fields, [])
+    q.sets = std.mem.replace(mut p.sets, [])
+    q
+}
+
+priv fn Parser.desc(mut p: Parser) -> Option<str> fails { Bad } {
+    if p.tok is .Str || p.tok is .Block { let t = string_text(p)?; p.next()?; return .Some(t) }
+    .None
+}
+
+priv fn Parser.input_def(mut p: Parser) -> InputDef fails { Bad } {
+    let desc = p.desc()?
+    let pos = p.pos
+    let name = p.name()?
+    p.need(':')?
+    let ty = p.type_ref()?
+    let default: Option<Value> = if p.eat('=')? { .Some(p.value(true)?) } else { .None }
+    InputDef { name, ty, default, desc, directives: p.directives(true)?, pos }
+}
+
+priv fn Parser.field_defs(mut p: Parser) -> Vec<FieldDef> fails { Bad } {
+    let out: Vec<FieldDef> = []
+    if !p.eat('{')? { return out }
+    while !p.eat('}')? {
+        let desc = p.desc()?
+        let pos = p.pos
+        let name = p.name()?
+        let args: Vec<InputDef> = []
+        if p.eat('(')? { while !p.eat(')')? { args.push(p.input_def()?) } }
+        p.need(':')?
+        out.push(FieldDef { name, args, ty: p.type_ref()?, desc, directives: p.directives(true)?, pos })
+    }
+    out
+}
+
+/// Names separated by `sep`, which may also come first.
+priv fn Parser.names(mut p: Parser, sep: u8) -> Vec<str> fails { Bad } {
+    let _ = p.eat(sep)?
+    let out: Vec<str> = [p.name()?]
+    while p.eat(sep)? || (sep == '&' && p.tok is .Name) { out.push(p.name()?) }
+    out
+}
+
+/// Parses a schema file.
+pub fn parse_sdl(src: [u8]) -> Sdl fails { Bad } {
+    let p = Parser.new(src, Limits { depth: 64, tokens: 10_000_000 })?
+    let out = Sdl { schemas: [], types: [] }
+    while !(p.tok is .Eof) {
+        let desc = p.desc()?
+        let pos = p.pos
+        let extend = p.is_word("extend")
+        if extend { p.next()? }
+        if !(p.tok is .Name) { fail p.unexpected("a definition") }
+        let word = p.name()?
+        if word == "schema" {
+            let directives = p.directives(true)?
+            let roots: Vec<Root> = []
+            if p.eat('{')? {
+                while !p.eat('}')? {
+                    let rp = p.pos
+                    let .Some(kind) = p.op_kind() else { fail p.unexpected("query, mutation or subscription") }
+                    p.next()?
+                    p.need(':')?
+                    roots.push(Root { kind, name: p.name()?, pos: rp })
+                }
+            }
+            out.schemas.push(SchemaDef { directives, roots, pos })
+            continue
+        }
+        if word == "directive" {
+            // Tailcall prints definitions of its own directives. They hold nothing a server needs.
+            p.need('@')?
+            let _ = p.name()?
+            if p.eat('(')? { while !p.eat(')')? { let _ = p.input_def()? } }
+            if p.is_word("repeatable") { p.next()? }
+            if !p.is_word("on") { fail p.unexpected("\"on\"") }
+            p.next()?
+            let _ = p.names('|')?
+            continue
+        }
+        let name = p.name()?
+        let implements: Vec<str> = []
+        if (word == "type" || word == "interface") && p.is_word("implements") { p.next()?; implements = p.names('&')? }
+        let directives = p.directives(true)?
+        let body: Body = match word {
+            "scalar" => .Scalar,
+            "type" => .Object { implements, fields: p.field_defs()? },
+            "interface" => .Interface { fields: p.field_defs()? },
+            "union" => {
+                p.need('=')?
+                .Union { members: p.names('|')? }
+            }
+            "enum" => {
+                let values: Vec<EnumDef> = []
+                if p.eat('{')? {
+                    while !p.eat('}')? {
+                        let vd = p.desc()?
+                        let vp = p.pos
+                        values.push(EnumDef { name: p.name()?, desc: vd, directives: p.directives(true)?, pos: vp })
+                    }
+                }
+                .Enum { values }
+            }
+            "input" => {
+                let fields: Vec<InputDef> = []
+                if p.eat('{')? { while !p.eat('}')? { fields.push(p.input_def()?) } }
+                .Input { fields }
+            }
+            _ => fail Bad { msg: "Syntax Error: unexpected \"$word\"", pos },
+        }
+        out.types.push(TypeDef { name, desc, directives, body, extend, pos })
+    }
+    out
+}

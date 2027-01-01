@@ -1,0 +1,386 @@
+namespace schema
+
+fn Loader.str(mut l: Loader, a: gql.Arg) -> str {
+    if a.value is .Str(text) { return text.clone() }
+    l.fault("${a.name} must be a string")
+    ""
+}
+
+fn Loader.bool(mut l: Loader, a: gql.Arg) -> bool {
+    if a.value is .Bool(v) { return v }
+    l.fault("${a.name} must be true or false")
+    false
+}
+
+fn Loader.int(mut l: Loader, a: gql.Arg, max: u64) -> u64 {
+    if a.value is .Int(text) {
+        let n = std.num.parse_u64(text) ?? std.u64.MAX
+        if n <= max { return n }
+    }
+    l.fault("${a.name} must be a whole number from 0 to $max")
+    0
+}
+
+/// An option that Tailcall has and this server lacks. Turning it off is fine.
+fn Loader.unsupported(mut l: Loader, a: gql.Arg) {
+    if a.value is .Bool(v) { if !v { return } }
+    if a.value is .Null { return }
+    l.fault("${a.name} is not supported yet")
+}
+
+priv fn object(v: gql.Value) -> Vec<gql.ObjField> { if v is .Object(fields) { fields.clone() } else { [] } }
+
+/// Splits `{key: .., value: .., more..}` objects, checking names against `also`.
+fn Loader.pairs(mut l: Loader, a: gql.Arg, also: str) -> Vec<(str, str, bool)> {
+    let out: Vec<(str, str, bool)> = []
+    let items: Vec<gql.Value> = if a.value is .List(items) { items.clone() } else { [a.value.clone()] }
+    for item in items {
+        let key: Option<str> = .None
+        let value: Option<str> = .None
+        let extra = false
+        for f in object(item) {
+            match f.value {
+                .Str(text) | .Int(text) | .Float(text) => {
+                    if f.name == "key" { key = .Some(text.clone()) } else if f.name == "value" { value = .Some(text.clone()) }
+                    else { l.fault("unknown option '${f.name}' in ${a.name}") }
+                }
+                .Bool(v) => if f.name == also { extra = v } else if f.name == "value" { value = .Some("$v") } else { l.fault("unknown option '${f.name}' in ${a.name}") },
+                _ => l.fault("'${f.name}' in ${a.name} must be text"),
+            }
+        }
+        if key is .Some(k) && value is .Some(v) { out.push((k.clone(), v.clone(), extra)) }
+        else { l.fault("${a.name} needs a list of {key, value} objects") }
+    }
+    out
+}
+
+priv fn header_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let good = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !good { return false }
+    }
+    true
+}
+
+/// Text that is safe inside a header line.
+pub fn header_value(s: [u8]) -> bool {
+    for b in s { if (b < 32 && b != 9) || b == 127 { return false } }
+    true
+}
+
+/// Headers that describe the message itself. Setting them by hand would break the framing.
+priv fn framing(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade" | "te" | "trailer" | "keep-alive" | "proxy-connection" | "expect" => true,
+        _ => false,
+    }
+}
+
+fn Loader.read_server(mut l: Loader, d: gql.Directive) {
+    for a in d.args {
+        match a.name {
+            "port" => l.server.port = l.int(a, 65535).to_u16(),
+            "hostname" => l.server.hostname = l.str(a),
+            "workers" => l.server.workers = l.int(a, 256),
+            "introspection" => l.server.introspection = l.bool(a),
+            "globalResponseTimeout" => l.server.timeout_ms = l.int(a, 86_400_000),
+            // Queries are always validated, so both values mean the same.
+            "queryValidation" => { let _ = l.bool(a) }
+            "enableJIT" | "pipelineFlush" => (),
+            "vars" => for (key, value, _) in move l.pairs(a, "") { l.server.vars.push(Pair { key, value }) },
+            "headers" => {
+                if !(a.value is .Object(_)) { l.fault("headers must be an object"); continue }
+                for f in object(a.value) {
+                    if f.name == "custom" {
+                        let inner = gql.Arg { name: "custom", value: f.value.clone(), pos: a.pos }
+                        for (key, value, _) in move l.pairs(inner, "") {
+                            if !header_name(key) || framing(key) || !header_value(value) { l.fault("header '$key' is not allowed") }
+                            l.server.headers.push(Pair { key, value })
+                        }
+                    } else { l.unsupported(gql.Arg { name: "headers.${f.name}", value: f.value.clone(), pos: a.pos }) }
+                }
+            }
+            "routes" => for f in object(a.value) {
+                let path = if f.value is .Str(text) { text.clone() } else { "" }
+                if !path.starts_with("/") { l.fault("routes.${f.name} must start with /") }
+                match f.name {
+                    "graphQL" => l.server.graphql_path = path,
+                    "status" => l.server.status_path = path,
+                    _ => l.fault("unknown option 'routes.${f.name}'"),
+                }
+            },
+            "version" => if !(a.value == gql.Value.Enum { name: "HTTP1" }) { l.fault("version: only HTTP1 is supported") },
+            "apolloTracing" | "batchRequests" | "enableFederation" | "responseValidation" | "script" | "showcase" => l.unsupported(a),
+            _ => l.fault("unknown option '${a.name}'"),
+        }
+    }
+}
+
+fn Loader.read_upstream(mut l: Loader, d: gql.Directive) {
+    for a in d.args {
+        match a.name {
+            "timeout" => l.upstream.timeout_s = l.int(a, 86_400),
+            "connectTimeout" => l.upstream.connect_timeout_s = l.int(a, 86_400),
+            "poolIdleTimeout" => l.upstream.idle_timeout_s = l.int(a, 86_400),
+            "poolMaxIdlePerHost" => l.upstream.max_idle = l.int(a, 65_535),
+            "userAgent" => {
+                l.upstream.user_agent = l.str(a)
+                if !header_value(l.upstream.user_agent) { l.fault("userAgent has characters that are not allowed") }
+            }
+            "allowedHeaders" => {
+                if a.value is .List(items) {
+                    for v in items {
+                        if v is .Str(text) {
+                            let name = std.text.ascii_lower_str(text)
+                            if !header_name(name) || framing(name) { l.fault("header '$text' cannot be forwarded") }
+                            l.upstream.allowed_headers.push(name)
+                        } else { l.fault("allowedHeaders must be a list of strings") }
+                    }
+                } else { l.fault("allowedHeaders must be a list of strings") }
+            }
+            "batch" => {
+                let delay: u64 = 0
+                for f in object(a.value) {
+                    let inner = gql.Arg { name: "batch.${f.name}", value: f.value.clone(), pos: a.pos }
+                    match f.name {
+                        "delay" => delay = l.int(inner, 60_000),
+                        "maxSize" => l.upstream.batch_size = l.int(inner, 1_000_000),
+                        "headers" => if f.value != (gql.Value.List { items: [] }) { l.unsupported(inner) },
+                        _ => l.fault("unknown option 'batch.${f.name}'"),
+                    }
+                }
+                l.upstream.batch = delay > 0 && l.upstream.batch_size > 0
+            }
+            "proxy" => {
+                let found = false
+                for f in object(a.value) {
+                    if f.name != "url" { l.fault("unknown option 'proxy.${f.name}'"); continue }
+                    if f.value is .Str(text) {
+                        if l.split_url(text) is .Some((host, _)) { l.upstream.proxy = .Some(host); found = true }
+                    }
+                }
+                if !found { l.fault("proxy needs a url") }
+            }
+            // These change speed, not results.
+            "httpCache" => if l.int(a, std.u64.MAX) > 0 { l.warnings.push("@upstream(httpCache) is not supported yet: replies are not cached") },
+            "keepAliveInterval" | "keepAliveTimeout" | "keepAliveWhileIdle" | "tcpKeepAlive" => (),
+            "verifySSL" => (),
+            "http2Only" | "onRequest" | "baseURL" => l.unsupported(a),
+            _ => l.fault("unknown option '${a.name}'"),
+        }
+    }
+}
+
+/// Splits an `http://` address into its host and the rest, which is empty or starts with `/` or `?`.
+fn Loader.split_url(mut l: Loader, url: str) -> Option<(Host, str)> {
+    if url.starts_with("https://") { l.fault("https:// is not supported yet"); return .None }
+    if !url.starts_with("http://") { l.fault("'$url' is not an absolute http:// address"); return .None }
+    let rest = url[7..url.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && !(rest.byte(end) == '/' || rest.byte(end) == '?' || rest.byte(end) == '#') { end += 1 }
+    let authority = rest[0..end].clone()
+    if authority.contains("@") { l.fault("a user name or password in an address is not supported"); return .None }
+    let name = authority.clone()
+    let port: u64 = 80
+    let bracket = authority.find("]") ?? 0
+    let colon = authority.find_from(":", bracket) ?? authority.len()
+    if colon < authority.len() {
+        port = std.num.parse_u64(authority[colon + 1..authority.len()]) ?? 0
+        name = authority[0..colon].clone()
+    }
+    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
+    let good = name.len() > 0 && port > 0 && port <= 65535
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == ':') { good = false }
+    }
+    if !good { l.fault("'$authority' is not a valid host"); return .None }
+    let shown = if port == 80 && colon < authority.len() { authority[0..colon].clone() } else { authority.clone() }
+    .Some((Host { dial: name, port: port.to_u16(), authority: shown, proxied: false }, rest[end..rest.len()].clone()))
+}
+
+priv fn url_literal(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b >= 127 || b == '"' || b == '<' || b == '>' || b == '`' || b == '{' || b == '}' { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn encode_literals(mut t: Template) {
+    for i in 0..t.segs.len() {
+        let fixed: Option<str> = if t.segs[i] is .Lit(text) { .Some(url_literal(text)) } else { .None }
+        if fixed is .Some(f) { t.segs[i] = .Lit { text: f } }
+    }
+}
+
+/// Cuts a template at the first `c` in its text.
+priv fn cut(move t: Template, c: str) -> (Template, Option<Template>) {
+    let left = Template { segs: [] }
+    let right = Template { segs: [] }
+    let found = false
+    for s in move t.segs {
+        if found { right.segs.push(s); continue }
+        if s is .Lit(text) {
+            let at = text.find(c) ?? text.len()
+            if at < text.len() {
+                push_lit(mut left, text[0..at].clone())
+                push_lit(mut right, text[at + c.len()..text.len()].clone())
+                found = true
+                continue
+            }
+        }
+        left.segs.push(s)
+    }
+    (left, if found { .Some(right) } else { .None })
+}
+
+priv fn known_method(m: str) -> bool {
+    match m { "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => true, _ => false }
+}
+
+fn Loader.read_http(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Source> needs { std.sys.Env } {
+    let h = Http { method: "GET", host: 0, path: Template { segs: [] }, query: [], headers: [], body: .None, batch: .None, dedupe: false }
+    let url: Option<str> = .None
+    let batch_key: Vec<str> = []
+    let before = l.faults.len()
+    for a in d.args {
+        match a.name {
+            "url" => url = .Some(l.str(a)),
+            "method" => {
+                h.method = match a.value { .Str(text) => text.clone(), .Enum(name) => name.clone(), _ => "" }
+                if !known_method(h.method) { l.fault("unknown method '${h.method}'") }
+            }
+            "body" => {
+                l.in("body")
+                h.body = .Some(match a.value {
+                    .Str(text) => {
+                        // A lone expression is sent as it is. Inside more text, strings are escaped as JSON.
+                        let alone = pieces(text).len() == 1
+                        let t = l.template(text, if alone { .Text } else { .Quoted }, scope, false)
+                        if !alone { unescape_literals(mut t, text, mut l, scope) } else { t }
+                    }
+                    _ => l.json_template(a.value, .JsonText, scope),
+                })
+                l.out()
+            }
+            "query" => {
+                l.in("query")
+                for (key, value, skip) in move l.pairs(a, "skipEmpty") {
+                    let t = l.template(value, .Text, scope, false)
+                    encode_literals(mut t)
+                    h.query.push(Param { key: url_literal(key).replace("&", "%26").replace("=", "%3D").replace("#", "%23"), value: t, skip_empty: skip, inline: false })
+                }
+                l.out()
+            }
+            "headers" => {
+                l.in("headers")
+                for (key, value, _) in move l.pairs(a, "") {
+                    if !header_name(key) || framing(key) { l.fault("header '$key' is not allowed") }
+                    if !header_value(value) { l.fault("header '$key' has characters that are not allowed") }
+                    h.headers.push(Header { key: std.text.ascii_lower_str(key), value: l.template(value, .Text, scope, false) })
+                }
+                l.out()
+            }
+            "batchKey" => {
+                let items: Vec<gql.Value> = if a.value is .List(items) { items.clone() } else { [a.value.clone()] }
+                for v in items { if v is .Str(text) { batch_key.push(text.clone()) } else { l.fault("batchKey must be a list of strings") } }
+            }
+            "dedupe" => h.dedupe = l.bool(a),
+            "encoding" => if !(a.value == gql.Value.Enum { name: "ApplicationJson" }) { l.fault("encoding: only ApplicationJson is supported yet") },
+            "onRequest" | "onResponseBody" | "select" | "input" | "output" | "baseURL" | "path" => l.unsupported(a),
+            _ => l.fault("unknown option '${a.name}'"),
+        }
+    }
+    let .Some(address) = url else { l.fault("url is required"); return .None }
+    l.in("url")
+    l.read_url(address, scope, mut h)
+    l.out()
+    if !batch_key.is_empty() {
+        if h.method != "GET" || h.body is .Some(_) { l.fault("batchKey is only supported on GET requests yet") }
+        else if !l.upstream.batch { l.fault("Batching capability was used without enabling it in upstream") }
+        else {
+            let found: Option<u64> = .None
+            for i in 0..h.query.len() {
+                if found is .None && h.query[i].value.segs.len() == 1 && h.query[i].value.uses(.Value) { found = .Some(i) }
+            }
+            if found is .Some(param) { h.batch = .Some(Batch { param, path: batch_key }) }
+            else { l.fault("batchKey needs a query parameter that is a single {{.value}} expression") }
+        }
+    }
+    if l.faults.len() > before { return .None }
+    l.https.push(h)
+    .Some(.Http { at: l.https.len().to_u32() - 1 })
+}
+
+/// A body written as JSON text already has its own quotes and escapes, so its literal parts stay as written.
+priv fn unescape_literals(mut t: Template, text: str, mut l: Loader, scope: Scope) -> Template needs { std.sys.Env } {
+    let out = Template { segs: [] }
+    let plain = l.faults.len()
+    for p in pieces(text) {
+        match p {
+            .Text(s) => push_lit(mut out, s),
+            .Path(names) => {
+                let one = l.template("{{.${std.text.join(names, ".")}}}", .Quoted, scope, false)
+                for s in move one.segs { match s { .Lit(text) => push_lit(mut out, text), _ => out.segs.push(s) } }
+            }
+        }
+    }
+    // The first pass has already reported these.
+    l.faults.truncate(plain)
+    t.segs.clear()
+    out
+}
+
+fn Loader.read_url(mut l: Loader, address: str, scope: Scope, mut h: Http) needs { std.sys.Env } {
+    let t = l.template(address, .Text, scope, true)
+    // The host must be known in advance, so that a query can never choose where requests go.
+    let .Some(first) = (if t.segs.len() > 0 { if t.segs[0] is .Lit(text) { .Some(text.clone()) } else { .None } } else { .None }) else {
+        l.fault("the host in '$address' must not depend on the query")
+        return
+    }
+    if t.segs.len() > 1 && first.starts_with("http://") && !first[7..first.len()].contains("/") {
+        l.fault("the host in '$address' must not depend on the query")
+        return
+    }
+    let .Some((host, rest)) = l.split_url(first) else { return }
+    if l.upstream.proxy is .Some(p) { host = Host { dial: p.dial.clone(), port: p.port, authority: host.authority, proxied: true } }
+    let at = l.hosts.find_index({ x => x == host })
+    if at is .Some(i) { h.host = i.to_u32() } else { h.host = l.hosts.len().to_u32(); l.hosts.push(host) }
+
+    t.segs[0] = .Lit { text: if rest.starts_with("/") { rest } else { "/$rest" } }
+    let (whole, _) = cut(move t, "#")
+    let (path, query) = cut(move whole, "?")
+    encode_literals(mut path)
+    h.path = path
+    if query is .Some(q) {
+        let inline: Vec<Param> = []
+        let left: Option<Template> = .Some(q.clone())
+        while left is .Some(part) {
+            let (one, more) = cut(part.clone(), "&")
+            let (key, value) = cut(move one, "=")
+            if !key.is_const() { l.fault("the name of a query parameter must be fixed") }
+            let v = value.unwrap_or(Template { segs: [] })
+            encode_literals(mut v)
+            if key.segs.len() > 0 { inline.push(Param { key: url_literal(key.text()), value: v, skip_empty: true, inline: true }) }
+            left = more
+        }
+        // Parameters in the address come before the ones in `query`.
+        for p in h.query { inline.push(p.clone()) }
+        h.query = inline
+    }
+}
+
+fn Loader.read_expr(mut l: Loader, d: gql.Directive, scope: Scope) -> Option<Source> needs { std.sys.Env } {
+    let body: Option<Template> = .None
+    for a in d.args {
+        if a.name == "body" { body = .Some(l.json_template(a.value, .Json, scope)) } else { l.fault("unknown option '${a.name}'") }
+    }
+    let .Some(b) = body else { l.fault("body is required"); return .None }
+    l.exprs.push(b.clone())
+    .Some(.Expr { at: l.exprs.len().to_u32() - 1 })
+}

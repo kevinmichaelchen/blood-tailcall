@@ -1,0 +1,315 @@
+namespace schema
+
+pub struct File { pub name: str, pub text: str }
+
+struct Loader {
+    types: Vec<Type> = [],
+    type_at: Map<str, u32>,
+    server: Server = Server {},
+    upstream: Upstream = Upstream {},
+    hosts: Vec<Host> = [],
+    https: Vec<Http> = [],
+    exprs: Vec<Template> = [],
+    faults: Vec<Fault> = [],
+    warnings: Vec<str> = [],
+    /// Where the next fault is.
+    at: Vec<str> = [],
+}
+
+fn Loader.fault(mut l: Loader, msg: str) {
+    if l.faults.len() < 200 { l.faults.push(Fault { msg: msg.clone(), at: l.at.clone() }) }
+}
+
+fn Loader.in(mut l: Loader, name: str) { l.at.push(name.clone()) }
+fn Loader.out(mut l: Loader) { let _ = l.at.pop() ?? "" }
+
+/// Scalars that need no declaration, as in Tailcall.
+priv const SCALARS: [str; 22] = ["Int", "Float", "String", "Boolean", "ID", "Empty", "Email", "PhoneNumber", "Date", "DateTime", "Url",
+    "JSON", "Int8", "Int16", "Int32", "Int64", "Int128", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128"]
+
+priv fn scalar_of(name: str) -> Scalar {
+    match name { "Int" => .Int, "Float" => .Float, "String" => .Str, "Boolean" => .Bool, "ID" => .Id, _ => .Any }
+}
+
+/// Reads and checks a configuration made of one or more files.
+pub fn load(files: Vec<File>) -> Schema needs { std.sys.Env } fails { Invalid } {
+    let l = Loader { type_at: Map.new() }
+    let schemas: Vec<gql.SchemaDef> = []
+    let defs: Vec<gql.TypeDef> = []
+    for f in files {
+        try {
+            let sdl = gql.parse_sdl(f.text)?
+            let gql.Sdl { schemas: s, types: t } = move sdl
+            for x in move s { schemas.push(x) }
+            for x in move t { defs.push(x) }
+        } catch { gql.Bad { msg, pos } => l.faults.push(Fault { msg: "${f.name}:${pos.line}:${pos.col}: $msg", at: [] }) }
+    }
+    if l.faults.len() > 0 { fail Invalid { faults: l.faults } }
+
+    for s in schemas {
+        for d in s.directives {
+            l.in("schema")
+            l.in("@${d.name}")
+            match d.name {
+                "server" => l.read_server(d),
+                "upstream" => l.read_upstream(d),
+                "link" | "telemetry" => l.fault("@${d.name} is not supported yet"),
+                _ => l.fault("unknown directive @${d.name}"),
+            }
+            l.out()
+            l.out()
+        }
+    }
+
+    defs = merge(mut l, move defs)
+    for d in defs { l.declare(d) }
+    for name in SCALARS { l.builtin(name) }
+    l.declare_meta()
+    for d in defs { l.fill(d) }
+
+    let query_name = "Query"
+    let mutation_name = "Mutation"
+    let named_mutation = false
+    for s in schemas {
+        for r in s.roots {
+            match r.kind {
+                .Query => query_name = r.name.clone(),
+                .Mutation => { mutation_name = r.name.clone(); named_mutation = true }
+                .Subscription => l.fault("subscriptions are not supported"),
+            }
+        }
+    }
+    let query = l.root(query_name, true)
+    let mutation = l.root(mutation_name, named_mutation)
+    if l.faults.is_empty() {
+        // Sources refer to other types, so they come after every type is known.
+        for d in defs { l.sources(d, [query, mutation]) }
+        if query is .Some(q) { l.check_resolvers(q) }
+        if mutation is .Some(m) { l.check_resolvers(m) }
+        l.check_input_cycles()
+    }
+    if l.faults.len() > 0 { fail Invalid { faults: l.faults } }
+    let .Some(q) = query else { fail Invalid { faults: l.faults } }
+    let meta = l.meta_fields()
+    let Loader { types, type_at, server, upstream, hosts, https, exprs, warnings, .. } = move l
+    Schema { types, type_at, query: q, mutation, server, upstream, hosts, https, exprs, meta, warnings }
+}
+
+/// Joins `extend type` and types split over several files.
+priv fn merge(mut l: Loader, move defs: Vec<gql.TypeDef>) -> Vec<gql.TypeDef> {
+    let out: Vec<gql.TypeDef> = []
+    let at: Map<str, u64> = Map.new()
+    for d in move defs {
+        let .Some(i) = at.lookup(d.name) else {
+            at.insert(d.name.clone(), out.len())
+            out.push(d)
+            continue
+        }
+        let gql.TypeDef { name, body, directives, .. } = move d
+        for x in move directives { out[i].directives.push(x) }
+        let (both, joined) = join(std.mem.replace(mut out[i].body, .Scalar), move body)
+        out[i].body = both
+        if !joined { l.fault("type '$name' is defined twice with different kinds") }
+    }
+    out
+}
+
+priv fn join(move a: gql.Body, move b: gql.Body) -> (gql.Body, bool) {
+    match (move a, move b) {
+        (.Object { implements, fields }, .Object { fields: more, .. }) => {
+            for f in move more { fields.push(f) }
+            (.Object { implements, fields }, true)
+        }
+        (.Input(fields), .Input(more)) => { for f in move more { fields.push(f) }; (.Input { fields }, true) }
+        (.Enum(values), .Enum(more)) => { for v in move more { values.push(v) }; (.Enum { values }, true) }
+        (.Scalar, .Scalar) => (.Scalar, true),
+        (x, _) => (x, false),
+    }
+}
+
+fn Loader.add(mut l: Loader, move t: Type) {
+    l.type_at.insert(t.name.clone(), l.types.len().to_u32())
+    l.types.push(t)
+}
+
+fn Loader.builtin(mut l: Loader, name: str) {
+    if l.type_at.contains(name) { return }
+    l.add(Type { name: name.clone(), desc: .None, kind: .Scalar, scalar: scalar_of(name), field_at: Map.new() })
+}
+
+fn Loader.declare(mut l: Loader, d: gql.TypeDef) {
+    l.in(d.name)
+    if d.name.starts_with("__") { l.fault("names that start with two underscores are reserved") }
+    let kind: Kind = match d.body {
+        .Scalar => .Scalar,
+        .Object { implements, .. } => {
+            if implements.len() > 0 { l.fault("interfaces are not supported yet") }
+            .Object
+        }
+        .Enum(_) => .Enum,
+        .Input(_) => .Input,
+        .Interface(_) => { l.fault("interfaces are not supported yet"); .Object }
+        .Union(_) => { l.fault("unions are not supported yet"); .Object }
+    }
+    for x in d.directives {
+        if x.name == "specifiedBy" && kind is .Scalar { continue }
+        l.fault("@${x.name} is not supported on a type")
+    }
+    l.add(Type { name: d.name.clone(), desc: d.desc.clone(), kind, scalar: scalar_of(d.name), field_at: Map.new() })
+    l.out()
+}
+
+fn Loader.ty(mut l: Loader, t: gql.TypeRef, input: bool) -> Ty {
+    let .Some(base) = l.type_at.lookup(t.name) else {
+        l.fault("Undeclared type '${t.name}' was found")
+        return Ty { base: 0, wrap: t.wrap }
+    }
+    let kind = l.types[base.to_u64()].kind
+    if input && kind is .Object { l.fault("'${t.name}' is not an input type") }
+    if !input && kind is .Input { l.fault("'${t.name}' is an input type") }
+    Ty { base, wrap: t.wrap }
+}
+
+fn Loader.inputs(mut l: Loader, defs: Vec<gql.InputDef>) -> Vec<Input> {
+    let out: Vec<Input> = []
+    for a in defs {
+        l.in(a.name)
+        if out.find_index({ x => x.name == a.name }) is .Some(_) { l.fault("defined twice") }
+        for d in a.directives { if d.name != "deprecated" { l.fault("@${d.name} is not supported on an argument") } }
+        out.push(Input { name: a.name.clone(), desc: a.desc.clone(), ty: l.ty(a.ty, true), default: a.default.clone() })
+        l.out()
+    }
+    out
+}
+
+priv fn reason(d: gql.Directive) -> str {
+    for a in d.args { if a.name == "reason" { if a.value is .Str(text) { return text.clone() } } }
+    "No longer supported"
+}
+
+fn Loader.fill(mut l: Loader, d: gql.TypeDef) {
+    let .Some(me) = l.type_at.lookup(d.name) else { return }
+    let i = me.to_u64()
+    l.in(d.name)
+    match d.body {
+        .Object { fields, .. } => {
+            if fields.is_empty() { l.fault("a type needs at least one field") }
+            for f in fields {
+                l.in(f.name)
+                if f.name.starts_with("__") { l.fault("names that start with two underscores are reserved") }
+                let args = l.inputs(f.args)
+                let ty = l.ty(f.ty, false)
+                let deprecated: Option<str> = .None
+                for x in f.directives { if x.name == "deprecated" { deprecated = .Some(reason(x)) } }
+                if l.types[i].field_at.contains(f.name) { l.fault("defined twice") }
+                let n = l.types[i].fields.len().to_u32()
+                l.types[i].field_at.insert(f.name.clone(), n)
+                l.types[i].fields.push(Field { name: f.name.clone(), desc: f.desc.clone(), args, ty, source: .Parent, deprecated })
+                l.out()
+            }
+        }
+        .Input(fields) => {
+            if fields.is_empty() { l.fault("an input needs at least one field") }
+            let inputs = l.inputs(fields)
+            l.types[i].inputs = inputs
+        }
+        .Enum(values) => {
+            if values.is_empty() { l.fault("an enum needs at least one value") }
+            for v in values {
+                let deprecated: Option<str> = .None
+                for x in v.directives {
+                    if x.name == "deprecated" { deprecated = .Some(reason(x)) } else { l.fault("@${x.name} is not supported on an enum value") }
+                }
+                l.types[i].values.push(EnumValue { name: v.name.clone(), desc: v.desc.clone(), deprecated })
+            }
+        }
+        _ => (),
+    }
+    l.out()
+}
+
+fn Loader.root(mut l: Loader, name: str, required: bool) -> Option<u32> {
+    let found = l.type_at.lookup(name)
+    if found is .Some(i) {
+        if !(l.types[i.to_u64()].kind is .Object) { l.fault("'$name' must be an object type") }
+    } else if required { l.fault("type '$name' is not defined") }
+    found
+}
+
+/// Reads the directives that say where each field's data comes from.
+fn Loader.sources(mut l: Loader, d: gql.TypeDef, roots: Vec<Option<u32>>) needs { std.sys.Env } {
+    let .Some(me) = l.type_at.lookup(d.name) else { return }
+    if !(d.body is .Object { .. }) { return }
+    let fields: Vec<gql.FieldDef> = if d.body is .Object { fields, .. } { fields.clone() } else { [] }
+    l.in(d.name)
+    for k in 0..fields.len() {
+        let f = fields[k]
+        l.in(f.name)
+        let source: Source = .Parent
+        for x in f.directives {
+            if x.name == "deprecated" { continue }
+            l.in("@${x.name}")
+            let scope = Scope { parent: me, args: l.types[me.to_u64()].fields[k].args.clone() }
+            let found: Option<Source> = match x.name {
+                "http" => l.read_http(x, scope),
+                "expr" => l.read_expr(x, scope),
+                "call" | "grpc" | "graphQL" | "js" | "cache" | "protected" | "modify" | "omit" | "addField" | "discriminate" => {
+                    l.fault("@${x.name} is not supported yet")
+                    .None
+                }
+                _ => { l.fault("unknown directive @${x.name}"); .None }
+            }
+            if found is .Some(s) {
+                if !(source is .Parent) { l.fault("more than one source for a field is not supported yet") }
+                source = s
+            }
+            l.out()
+        }
+        if source is .Parent && roots.contains(.Some(me)) {
+            let ty = l.types[me.to_u64()].fields[k].ty
+            if l.types[ty.base.to_u64()].kind is .Object && !ty.wrap.is_list() { source = .Group }
+        }
+        l.types[me.to_u64()].fields[k].source = source
+        l.out()
+    }
+    l.out()
+}
+
+/// Every root field needs a source. A field that only groups others passes the duty on to them.
+fn Loader.check_resolvers(mut l: Loader, root: u32) {
+    let todo: Vec<u32> = [root]
+    let seen: Vec<u32> = [root]
+    while !todo.is_empty() {
+        let at = todo.pop() ?? root
+        for k in 0..l.types[at.to_u64()].fields.len() {
+            let source = l.types[at.to_u64()].fields[k].source
+            let ty = l.types[at.to_u64()].fields[k].ty
+            let missing = source is .Parent
+            if source is .Group && !seen.contains(ty.base) { seen.push(ty.base); todo.push(ty.base) }
+            if missing {
+                let place: Vec<str> = [l.types[at.to_u64()].name.clone(), l.types[at.to_u64()].fields[k].name.clone()]
+                l.at = place
+                l.fault("No resolver has been found in the schema")
+                l.at = []
+            }
+        }
+    }
+}
+
+/// An input that requires itself can never be written down.
+fn Loader.check_input_cycles(mut l: Loader) {
+    for i in 0..l.types.len() {
+        if !(l.types[i].kind is .Input) { continue }
+        let seen: Vec<u32> = []
+        let todo: Vec<u32> = [i.to_u32()]
+        while !todo.is_empty() {
+            let at = todo.pop() ?? 0
+            for f in l.types[at.to_u64()].inputs {
+                if !(f.ty.wrap.required() && !f.ty.wrap.is_list()) || seen.contains(f.ty.base) { continue }
+                seen.push(f.ty.base)
+                todo.push(f.ty.base)
+            }
+        }
+        if seen.contains(i.to_u32()) { l.fault("input '${l.types[i].name}' requires itself") }
+    }
+}

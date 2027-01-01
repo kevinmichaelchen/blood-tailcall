@@ -1,0 +1,190 @@
+/// A checked configuration: the GraphQL types, and where each field's data comes from.
+namespace schema
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Scalar, Object, Enum, Input }
+
+/// How results and arguments of a scalar are checked. `Any` passes everything through.
+@derive(Copy, Eq, Show)
+pub enum Scalar { Int, Float, Str, Bool, Id, Any }
+
+/// A type reference: an index into `Schema.types`, and its lists and exclamation marks.
+@derive(Copy, Eq, Show)
+pub struct Ty { pub base: u32, pub wrap: gql.Wrap }
+
+pub struct Input { pub name: str, pub desc: Option<str>, pub ty: Ty, pub default: Option<gql.Value> }
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    /// The member of the parent value with the field's name.
+    Parent,
+    Http { at: u32 },
+    Expr { at: u32 },
+    /// An empty object, for a root field that only groups other fields.
+    Group,
+    /// `__schema` and `__type`.
+    MetaSchema,
+    MetaType,
+}
+
+pub struct Field {
+    pub name: str,
+    pub desc: Option<str>,
+    pub args: Vec<Input>,
+    pub ty: Ty,
+    pub source: Source,
+    pub deprecated: Option<str>,
+}
+
+pub struct EnumValue { pub name: str, pub desc: Option<str>, pub deprecated: Option<str> }
+
+pub struct Type {
+    pub name: str,
+    pub desc: Option<str>,
+    pub kind: Kind,
+    pub scalar: Scalar = .Any,
+    pub fields: Vec<Field> = [],
+    pub field_at: Map<str, u32>,
+    pub inputs: Vec<Input> = [],
+    pub values: Vec<EnumValue> = [],
+    /// One of the types of the introspection system.
+    pub meta: bool = false,
+}
+
+// Templates.
+
+@derive(Copy, Eq, Show)
+pub enum Var { Args, Value, Headers }
+
+/// How a template expression is written into the text around it.
+@derive(Copy, Eq, Show)
+pub enum How {
+    /// As text, objects as JSON.
+    Text,
+    /// As text inside a JSON string.
+    Quoted,
+    /// As a complete JSON value of its own kind.
+    Json,
+    /// As a complete JSON value, with numbers and booleans written as strings.
+    JsonText,
+}
+
+pub enum Seg { Lit { text: str }, Expr { of: Var, path: Vec<str>, how: How } }
+
+pub struct Template { pub segs: Vec<Seg> }
+
+pub struct Param {
+    pub key: str,
+    pub value: Template,
+    /// Left out when it has no value, instead of sent as a bare key.
+    pub skip_empty: bool,
+    /// Came from the URL itself.
+    pub inline: bool,
+}
+
+pub struct Header { pub key: str, pub value: Template }
+
+/// Many keys in one request. Parameter `param` repeats, and replies are matched by `path`.
+pub struct Batch { pub param: u64, pub path: Vec<str> }
+
+pub struct Http {
+    pub method: str,
+    pub host: u32,
+    pub path: Template,
+    pub query: Vec<Param>,
+    pub headers: Vec<Header>,
+    pub body: Option<Template>,
+    pub batch: Option<Batch>,
+    pub dedupe: bool,
+}
+
+/// An upstream server. `dial` and `port` differ from `authority` when a proxy is set.
+@derive(Eq)
+pub struct Host { pub dial: str, pub port: u16, pub authority: str, pub proxied: bool }
+
+pub struct Pair { pub key: str, pub value: str }
+
+pub struct Server {
+    pub port: u16 = 8000,
+    pub hostname: str = "127.0.0.1",
+    pub workers: u64 = 0,
+    pub introspection: bool = true,
+    /// Milliseconds, 0 for the built-in limit.
+    pub timeout_ms: u64 = 0,
+    pub headers: Vec<Pair> = [],
+    pub graphql_path: str = "/graphql",
+    pub status_path: str = "/status",
+    pub vars: Vec<Pair> = [],
+}
+
+pub struct Upstream {
+    pub timeout_s: u64 = 60,
+    pub connect_timeout_s: u64 = 60,
+    pub idle_timeout_s: u64 = 60,
+    pub max_idle: u64 = 60,
+    pub user_agent: str = "Tailcall/1.0",
+    /// Lower case.
+    pub allowed_headers: Vec<str> = [],
+    pub batch: bool = false,
+    pub batch_size: u64 = 100,
+    pub proxy: Option<Host> = .None,
+}
+
+pub struct Schema {
+    pub types: Vec<Type>,
+    pub type_at: Map<str, u32>,
+    pub query: u32,
+    pub mutation: Option<u32>,
+    pub server: Server,
+    pub upstream: Upstream,
+    pub hosts: Vec<Host>,
+    pub https: Vec<Http>,
+    pub exprs: Vec<Template>,
+    /// `__schema` and `__type`.
+    pub meta: Vec<Field>,
+    pub warnings: Vec<str>,
+}
+
+pub struct Fault { pub msg: str, pub at: Vec<str> }
+pub struct Invalid { pub faults: Vec<Fault> }
+
+pub fn Fault.line(f: Fault) -> str {
+    if f.at.is_empty() { f.msg.clone() } else { "${f.msg} [at ${std.text.join(f.at, ".")}]" }
+}
+
+pub fn Schema.find(s: Schema, name: str) -> Option<u32> { s.type_at.lookup(name) }
+
+pub fn Type.field(t: Type, name: str) -> Option<view Field> {
+    let .Some(i) = t.field_at.lookup(name) else { return .None }
+    .Some(t.fields[i.to_u64()])
+}
+
+pub fn Schema.ty_text(s: Schema, t: Ty) -> str {
+    let out = ""
+    for _ in 0..t.wrap.depth.to_u64() { out.push("[") }
+    out.push(s.types[t.base.to_u64()].name)
+    let level = t.wrap.depth.to_u64() + 1
+    while level > 0 {
+        level -= 1
+        if (t.wrap.nonnull >> level.to_u16()) & 1 == 1 { out.push("!") }
+        if level > 0 { out.push("]") }
+    }
+    out
+}
+
+pub fn Template.is_const(t: Template) -> bool {
+    for s in t.segs { if s is .Expr { .. } { return false } }
+    true
+}
+
+pub fn Template.uses(t: Template, v: Var) -> bool {
+    for s in t.segs { if s is .Expr { of, .. } { if of == v { return true } } }
+    false
+}
+
+/// The text of a template without expressions.
+pub fn Template.text(t: Template) -> str {
+    let out = ""
+    for s in t.segs { if s is .Lit(text) { out.push(text) } }
+    out
+}

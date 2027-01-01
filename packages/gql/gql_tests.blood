@@ -1,0 +1,90 @@
+namespace gql
+
+priv fn fault(s: str) -> str {
+    try { let _ = parse_query(s, Limits {})?; "" } catch { Bad { msg, pos } => "${pos.line}:${pos.col} $msg" }
+}
+
+test "a query with everything" {
+    let q = parse_query(r#"
+        query Q($a: [Int!]! = [1, 2], $b: In) @d(x: 1) {
+          one: posts(first: -3, f: 1.5e3, s: "a\u00e9\"b", e: RED, o: {k: $b, l: [true, null]}) @skip(if: $b) { id }
+          ...F @include(if: true)
+          ... on Query { greet }
+          ... { greet }
+        }
+        fragment F on Query { greet }
+    "#, Limits {})?
+    assert q.ops.len() == 1 && q.frags.len() == 1
+    let op = q.ops[0]
+    assert op.vars[0].ty.wrap == Wrap { depth: 1, nonnull: 3 }
+    let sels = q.sets[op.sels.to_u64()]
+    assert sels.len() == 4
+    assert sels[0] is .Field(_)
+    if sels[0] is .Field(at) {
+        let f = q.fields[at.to_u64()]
+        assert f.alias == .Some("one") && f.args.len() == 5 && f.pos == Pos { line: 3, col: 11 }
+        assert f.args[2].value == Value.Str { text: "aé\"b" }
+    }
+}
+
+test "faults carry a position" {
+    assert fault("{user(id:1){id") == "1:15 Syntax Error: expected a name, found the end of the document"
+    assert fault("") != ""
+    assert fault("{}") != ""
+    assert fault("{a(b:)}") != ""
+    assert fault("{a b: }") != ""
+    assert fault(r#"query($a: Int = $b){a}"#) != ""
+    assert fault("{a(x: \"\n\")}") != ""
+    assert fault("{a(x: 01)}") != ""
+    assert fault("{a(x: \"\\ud800\")}") != ""
+    assert fault("fragment on on T{a}") != ""
+}
+
+test "depth and tokens are limited" {
+    let s = ""
+    for _ in 0..100 { s.push("{a") }
+    assert fault(s).contains("nested too deeply")
+    let v = "{a(x:"
+    for _ in 0..100 { v.push("[") }
+    assert fault(v).contains("nested too deeply")
+    let many = "{"
+    for _ in 0..30000 { many.push("a ") }
+    many.push("}")
+    assert fault(many).contains("too many tokens")
+}
+
+test "schema files" {
+    let d = parse_sdl(r#"
+        schema @server(port: 8000, vars: [{key: "a", value: "b"}]) { query: Query }
+        """
+          Docs
+            more
+        """
+        type Query implements A & B { a(x: Int = 1, "d" y: [S!]): [T!]! @http(url: "u", body: {"q-x": "1"}) @deprecated }
+        scalar S
+        enum E { A B @deprecated(reason: "old") }
+        union U = | A | B
+        input I { a: Int = 3 }
+        interface A { x: Int }
+        extend type Query { z: Int }
+        directive @http(url: String!) repeatable on FIELD_DEFINITION | OBJECT
+    "#)?
+    assert d.types.len() == 7 && d.schemas.len() == 1
+    assert d.types[0].desc == .Some("Docs\n  more")
+}
+
+test "damaged documents never trap" {
+    let seed = std.bytes.of_str(r#"query Q($a:[Int!]!=[1],$b:In)@d(x:1){o:p(f:-3,g:1.5e3,s:"a\u00e9\"",b:""" x
+  y""",o:{k:$b})@skip(if:$b){id ...F ...on Q{g}}}fragment F on Q{g}"#)
+    let rng = std.rand.seeded(11)
+    for _ in 0..20000 {
+        let s = seed.clone()
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(s.len())
+            s[at] = if rng.below(3) == 0 { rng.below(256).to_u8() } else { seed[rng.below(seed.len())] }
+        }
+        s.truncate(rng.below(s.len() + 1))
+        try { let _ = parse_query(s, Limits {})? } catch { _ => () }
+        try { let _ = parse_sdl(s)? } catch { _ => () }
+    }
+}
