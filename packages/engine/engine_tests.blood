@@ -12,7 +12,11 @@ type Query {
   file(name: String!): JSON @http(url: "http://up/f/{{.args.name}}")
   who: JSON @http(url: "http://up/who", headers: [{key: "X-A", value: "{{.headers.x-user}}"}])
   nums: Nums @http(url: "http://up/nums")
+  wrap: Outer @http(url: "http://up/wrap")
+  echo(a: Int, b: String): JSON @http(url: "http://up/echo", method: "POST", body: "{{.args}}")
 }
+type Outer { inner: Inner other: Nums }
+type Inner { greet: String @expr(body: "hi") nums: Nums @http(url: "http://up/nums") }
 type Mutation {
   add(input: NewPost!): Post @http(url: "http://up/posts", method: "POST", body: "{{.args.input}}")
 }
@@ -205,6 +209,22 @@ test "variables are checked" {
         }
         let (_, log) = ask("{$q,\"variables\":{\"i\":{\"title\":\"a\",\"tags\":\"b\"}}}", [("POST", "{\"id\":1}")])
         assert log == r#"POST /posts {"title":"a","tags":["b"],"kind":"NEWS"}"#
+    }
+}
+
+test "a type without values of its own needs no value from upstream" {
+    provide { std.sys.Host } {
+        let (a, _) = ask("{ wrap { inner { greet nums { i } } other { i } } }", [("GET /wrap", "{}"), ("GET /nums", "{\"i\":1}")])
+        assert a == r#"{"data":{"wrap":{"inner":{"greet":"hi","nums":{"i":1}},"other":null}}}"#
+        let (b, _) = ask("{ wrap { inner { greet } } }", [("GET /wrap", "{\"inner\":null}")])
+        assert b == r#"{"data":{"wrap":{"inner":null}}}"#
+    }
+}
+
+test "all arguments as one body" {
+    provide { std.sys.Host } {
+        let (_, log) = ask("{ echo(a: 1, b: \"x\") }", [("POST", "{}")])
+        assert log == r#"POST /echo {"a":1,"b":"x"}"#
     }
 }
 

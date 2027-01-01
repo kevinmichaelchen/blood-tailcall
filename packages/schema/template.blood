@@ -102,8 +102,8 @@ fn Loader.append(mut l: Loader, mut out: Template, s: str, how: How, scope: Scop
                         continue
                     }
                     "args" => {
-                        if rest.is_empty() { l.fault("expected an argument name after 'args'"); continue }
-                        l.check_args(rest, scope, required)
+                        // Without a name it stands for all arguments as one object.
+                        if !rest.is_empty() { l.check_args(rest, scope, required) }
                         out.segs.push(.Expr { of: .Args, path: rest, how })
                         continue
                     }
@@ -127,9 +127,9 @@ fn Loader.check_args(mut l: Loader, path: Vec<str>, scope: Scope, required: bool
         return
     }
     let ty = scope.args[i].ty
-    let optional = scope.args[i].default is .Some(_)
+    // Fields of an input may be nullable, as in Tailcall 1.6.14. The request is not sent without them.
+    if required && !ty.wrap.required() && !(scope.args[i].default is .Some(_)) { l.fault("argument '${path[0]}' is a nullable type"); return }
     for k in 1..path.len() {
-        if required && !ty.wrap.required() && !optional { l.fault("argument '${path[k - 1]}' is a nullable type"); return }
         let t = l.types[ty.base.to_u64()]
         if !(t.kind is .Input) { if t.scalar is .Any && t.kind is .Scalar { return }; l.fault("no argument '${std.text.join(path, ".")}' found"); return }
         let .Some(j) = t.inputs.find_index({ f => f.name == path[k] }) else {
@@ -137,11 +137,8 @@ fn Loader.check_args(mut l: Loader, path: Vec<str>, scope: Scope, required: bool
             return
         }
         let next = t.inputs[j].ty
-        let has_default = t.inputs[j].default is .Some(_)
         ty = next
-        optional = has_default
     }
-    if required && !ty.wrap.required() && !optional { l.fault("argument '${path[path.len() - 1]}' is a nullable type") }
 }
 
 fn Loader.check_value(mut l: Loader, path: Vec<str>, parent: u32) {

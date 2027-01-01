@@ -49,6 +49,8 @@ pub struct Type {
     pub values: Vec<EnumValue> = [],
     /// One of the types of the introspection system.
     pub meta: bool = false,
+    /// An object without values of its own: every field is fetched or computed.
+    pub grouping: bool = false,
 }
 
 // Templates.

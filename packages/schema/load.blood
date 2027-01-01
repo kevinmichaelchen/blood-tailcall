@@ -24,8 +24,8 @@ fn Loader.in(mut l: Loader, name: str) { l.at.push(name.clone()) }
 fn Loader.out(mut l: Loader) { let _ = l.at.pop() ?? "" }
 
 /// Scalars that need no declaration, as in Tailcall.
-priv const SCALARS: [str; 22] = ["Int", "Float", "String", "Boolean", "ID", "Empty", "Email", "PhoneNumber", "Date", "DateTime", "Url",
-    "JSON", "Int8", "Int16", "Int32", "Int64", "Int128", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128"]
+priv const SCALARS: [str; 23] = ["Int", "Float", "String", "Boolean", "ID", "Empty", "Email", "PhoneNumber", "Date", "DateTime", "Url",
+    "JSON", "Int8", "Int16", "Int32", "Int64", "Int128", "UInt8", "UInt16", "UInt32", "UInt64", "UInt128", "Bytes"]
 
 priv fn scalar_of(name: str) -> Scalar {
     match name { "Int" => .Int, "Float" => .Float, "String" => .Str, "Boolean" => .Bool, "ID" => .Id, _ => .Any }
@@ -84,9 +84,14 @@ pub fn load(files: Vec<File>) -> Schema needs { std.sys.Env } fails { Invalid } 
     if l.faults.is_empty() {
         // Sources refer to other types, so they come after every type is known.
         for d in defs { l.sources(d, [query, mutation]) }
-        if query is .Some(q) { l.check_resolvers(q) }
-        if mutation is .Some(m) { l.check_resolvers(m) }
+        // A source that was refused would be reported a second time as missing.
+        if l.faults.is_empty() {
+            if query is .Some(q) { l.check_resolvers(q) }
+            if mutation is .Some(m) { l.check_resolvers(m) }
+        }
         l.check_input_cycles()
+        l.mark_grouping()
+        l.warn_unchecked()
     }
     if l.faults.len() > 0 { fail Invalid { faults: l.faults } }
     let .Some(q) = query else { fail Invalid { faults: l.faults } }
@@ -292,6 +297,42 @@ fn Loader.check_resolvers(mut l: Loader, root: u32) {
                 l.fault("No resolver has been found in the schema")
                 l.at = []
             }
+        }
+    }
+}
+
+/// Tailcall checks what is inside these scalars, and this server does not.
+fn Loader.warn_unchecked(mut l: Loader) {
+    let used: Vec<str> = []
+    for t in l.types {
+        if t.meta { continue }
+        for f in t.fields {
+            l.unchecked(f.ty.base, mut used)
+            for a in f.args { l.unchecked(a.ty.base, mut used) }
+        }
+        for f in t.inputs { l.unchecked(f.ty.base, mut used) }
+    }
+    if used.len() > 0 { l.warnings.push("values of these scalars are passed on without a check: ${std.text.join(used, ", ")}") }
+}
+
+fn Loader.unchecked(l: Loader, base: u32, mut used: Vec<str>) {
+    let t = l.types[base.to_u64()]
+    if !(t.kind is .Scalar) || !(t.scalar is .Any) || t.name == "JSON" || t.name == "Empty" { return }
+    for name in SCALARS { if t.name == name && !used.contains(t.name) { used.push(t.name.clone()) } }
+}
+
+/// Marks the types that stand for nothing upstream. Repeats until no type is added.
+fn Loader.mark_grouping(mut l: Loader) {
+    let more = true
+    while more {
+        more = false
+        for i in 0..l.types.len() {
+            if !(l.types[i].kind is .Object) || l.types[i].grouping || l.types[i].fields.is_empty() { continue }
+            let all = true
+            for f in l.types[i].fields {
+                if f.source is .Parent && (f.ty.wrap.is_list() || !l.types[f.ty.base.to_u64()].grouping) { all = false }
+            }
+            if all { l.types[i].grouping = true; more = true }
         }
     }
 }

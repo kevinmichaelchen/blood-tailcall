@@ -44,7 +44,8 @@ test "mistakes are reported together, with their place" {
         text = faults("${HEAD}type Query { a: Int @http(url: \"http://h/{{.args.x}}\") c: Int @grpc(method: \"m\") d: Int }")
         assert text.contains("no argument 'x' found [at Query.a.@http.url]")
         assert text.contains("@grpc is not supported yet [at Query.c.@grpc]")
-        assert text.contains("No resolver has been found in the schema [at Query.d]")
+        assert !text.contains("No resolver")
+        assert faults("${HEAD}type Query { d: Int }") == "No resolver has been found in the schema [at Query.d]"
     }
 }
 

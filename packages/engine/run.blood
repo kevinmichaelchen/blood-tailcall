@@ -148,6 +148,7 @@ fn Run.field(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: L
         .Parent => {
             let found = docs.doc(at.doc).find(at.node, plan.steps[k.to_u64()].name, mut r.work)
             if found is .Some(node) { r.value(mut docs, s, plan, limits, k, Ref { doc: at.doc, node }, wrap) }
+            else if groups(s, plan.steps[k.to_u64()]) { r.value(mut docs, s, plan, limits, k, HERE, wrap) }
         }
         .Group => r.value(mut docs, s, plan, limits, k, HERE, wrap),
         .MetaSchema => (),
@@ -181,6 +182,9 @@ fn Run.field(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: L
         .Http(i) => r.request(mut docs, s, plan, limits, k, i, at),
     }
 }
+
+/// An object that is missing upstream still has its fields, if none of them was to come from there.
+pub fn groups(s: schema.Schema, st: Step) -> bool { !st.ty.wrap.is_list() && s.types[st.ty.base.to_u64()].grouping }
 
 /// Looks for fields to fetch below a value.
 fn Run.value(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, k: u32, at: Ref, wrap: gql.Wrap) {

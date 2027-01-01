@@ -117,7 +117,7 @@ priv fn Writer.field(mut w: Writer, x: Source, k: u32, at: Ref) -> bool {
     w.path.push(.Key { step: k })
     let wrap = st.ty.wrap
     let good = match st.source {
-        .Parent => if x.docs.doc(at.doc).get(at.node, st.name) is .Some(node) { w.value(x, k, Ref { doc: at.doc, node }, wrap) } else { w.null(x, k, wrap) },
+        .Parent => if x.docs.doc(at.doc).get(at.node, st.name) is .Some(node) { w.value(x, k, Ref { doc: at.doc, node }, wrap) } else if groups(x.s, st) { w.value(x, k, HERE_ROOT, wrap) } else { w.null(x, k, wrap) },
         .Group => w.value(x, k, HERE_ROOT, wrap),
         .MetaSchema => w.value(x, k, Ref { doc: META_DOC, node: x.docs.doc(META_DOC).get(0, "schema") ?? 0 }, wrap),
         .Expr(i) => if x.s.exprs[i.to_u64()].is_const() { w.value(x, k, Ref { doc: FIRST_EXPR + i, node: 0 }, wrap) } else { w.linked(x, k, at, wrap) },
