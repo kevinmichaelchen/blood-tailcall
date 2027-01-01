@@ -137,8 +137,9 @@ priv fn Reactor.request(mut r: Reactor, s: schema.Schema, i: u32) -> bool needs 
 
 priv fn Reactor.graphql(mut r: Reactor, s: schema.Schema, i: u32, move body: Vec<u8>, move headers: Vec<engine.Pair>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let gen = r.clients[i.to_u64()].gen
-    let id = body.clone()
-    for h in headers { id.push(0); id.push_str(h.name); id.push(0); id.push_str(h.value) }
+    let id: Vec<u8> = []
+    push_part(mut id, body)
+    for h in headers { push_part(mut id, h.name); push_part(mut id, h.value) }
     let key = std.Vec.into_str_lossy(move id)
     if r.sharing.lookup(key) is .Some(j) { r.jobs[j.to_u64()].clients.push((i, gen)); return }
 

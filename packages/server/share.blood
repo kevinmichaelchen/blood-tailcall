@@ -3,6 +3,13 @@
 /// want to start and what they have finished, so that one round needs one lock.
 namespace server
 
+/// Adds one part to the name of a piece of work. Its length comes first, so that no content can
+/// imitate the parts after it: a client must never join work that carries another client's headers.
+fn push_part(mut id: Vec<u8>, part: [u8]) {
+    id.push_u64_le(part.len())
+    id.push_bytes(part)
+}
+
 /// A piece of work in some loop: an execution (`op`) or an upstream request.
 @derive(Copy)
 struct Place { loop_id: u32, op: bool, slot: u32, gen: u32 }

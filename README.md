@@ -28,6 +28,7 @@ Supported: `@server`, `@upstream`, `@http` (with `batchKey` and `dedupe`), `@exp
 blood test
 python3 tests/hostile.py ./blood-tailcall
 bun tests/sharing.ts $PWD/blood-tailcall
+python3 tests/leak.py ./blood-tailcall
 bun tests/conformance/execution.ts $PWD/blood-tailcall $TAILCALL $SOURCE
 bun tests/conformance/config.ts $PWD/blood-tailcall $TAILCALL CONFIG_DIRECTORY
 (cd bench/mock && go build -o mock .) && python3 bench/run.py ./blood-tailcall $TAILCALL $OHA

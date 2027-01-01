@@ -10,9 +10,8 @@ fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoi
     if h.dedupe && get {
         let id: Vec<u8> = []
         id.push_u32_le(h.host)
-        id.append_copy(c.headers)
-        id.push(0)
-        id.append_copy(c.target)
+        push_part(mut id, c.headers)
+        push_part(mut id, c.target)
         let name = std.Vec.into_str_lossy(move id)
         if r.flying.lookup(name) is .Some(f) { r.fetches[f.to_u64()].waiters.push(waiter); return }
         key = .Some(name)
