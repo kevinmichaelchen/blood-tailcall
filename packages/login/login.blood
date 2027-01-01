@@ -1,0 +1,83 @@
+/// Who may read the fields with `@protected`.
+namespace login
+
+@derive(Show)
+pub struct Bad { why: str }
+
+enum Method { Basic { users: Vec<schema.Pair> }, Token { keys: Vec<Key>, rules: Rules } }
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Good, Missing, Wrong }
+
+@derive(Copy)
+struct Known { good: bool, until: u64 }
+
+pub struct Checker {
+    methods: Vec<Method>,
+    /// Earlier answers by provider and header. Checking a password takes long on purpose.
+    known: Map<str, Known>,
+}
+
+pub fn Checker.new(list: Vec<schema.Provider>) -> Checker fails { Bad } {
+    let methods: Vec<Method> = []
+    for p in list {
+        match p.login {
+            .Basic { users } => {
+                for u in users { let why = hash_problem(u.value); if why != "" { fail Bad { why: "${p.id}: the password of ${u.key} $why" } } }
+                methods.push(.Basic { users: users.clone() })
+            }
+            .Jwt { keys, issuer, audiences, optional_kid } => {
+                let found = try { read_keys(keys)? } catch { Bad { why } => fail Bad { why: "${p.id}: $why" } }
+                methods.push(.Token { keys: found, rules: Rules { issuer: issuer.clone(), audiences: audiences.clone(), optional_kid } })
+            }
+        }
+    }
+    Checker { methods, known: Map.new() }
+}
+
+pub fn Checker.none() -> Checker { Checker { methods: [], known: Map.new() } }
+
+/// Checks the `authorization` header against provider `i`. `now` is in seconds since 1970.
+pub fn Checker.check(mut c: Checker, i: u32, header: Option<str>, now: u64) -> Verdict {
+    let .Some(text) = header else { return .Missing }
+    if i.to_u64() >= c.methods.len() { return .Wrong }
+    let id: Vec<u8> = []
+    id.push_u32_le(i)
+    id.push_bytes(std.crypto.sha256(std.bytes.of_str(text)))
+    let name = std.enc.base64_str(id, .Standard)
+    if c.known.lookup(name) is .Some(k) { if k.until > now { return if k.good { .Good } else { .Wrong } } }
+    let (good, until) = match c.methods[i.to_u64()] {
+        .Basic { users } => (basic_good(users, text), now + 300),
+        .Token { keys, rules } => {
+            let token = after_scheme(text, "bearer")
+            let until: Option<u64> = if token is .Some(t) { token_good(keys, rules, t, now) } else { .None }
+            if until is .Some(end) { (true, end) } else { (false, now) }
+        }
+    }
+    if until > now {
+        if c.known.len() >= 10_000 { c.known.clear() }
+        c.known.insert(name, Known { good, until })
+    }
+    if good { .Good } else { .Wrong }
+}
+
+priv fn after_scheme(header: str, scheme: str) -> Option<str> {
+    let n = scheme.len()
+    if header.len() <= n + 1 || header.byte(n) != ' ' { return .None }
+    if std.text.ascii_lower_str(header[0..n].clone()) != scheme { return .None }
+    .Some(header[n + 1..header.len()].trim().clone())
+}
+
+priv fn basic_good(users: Vec<schema.Pair>, header: str) -> bool {
+    let .Some(code) = after_scheme(header, "basic") else { return false }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(code), .Standard) catch { _ => return false }
+    let text = std.Vec.into_str(move raw) catch { _ => return false }
+    let at = text.find(":") catch { _ => return false }
+    let name = text[0..at].clone()
+    let password = text[at + 1..text.len()].clone()
+    if password.len() > 1024 { return false }
+    for u in users { if u.key == name { return password_good(u.value, password) } }
+    // An unknown name takes as long as a known one.
+    if !users.is_empty() { let _ = password_good(users[0].value, password) }
+    false
+}

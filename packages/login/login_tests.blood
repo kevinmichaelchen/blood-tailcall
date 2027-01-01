@@ -1,0 +1,64 @@
+namespace login
+
+priv const KEYS: str = r#"{"keys":[{"kty":"RSA","n":"0pqlgmynACZNAH7Ah6uZpGJehCkOL9uRtNtWZ4h8zRsR0yxHN8dLvEMm1cvZqQaCxrxdDAdrS6Vegs35b2aNjup4rcd0M6HXMSUYJrOiHzmiZ4t1VPa4_E3x_M8BXkpokpH5OfF2iu9oft4PR8_4OaTwR3W5kBITXRruIeI8K6J-dmlDx_QZkYzCPHi8XiQexpm0HmImHjw0twmkhMZjZwLhAAlNbOVtTZaawIWPUh6HCHaqKl-mRjcdGUxZujhpRTxpcAKyH7hOleNf-ZTzYk1QO5CLNX6Ee9uX7oNNYUrgAU9LHHOFiwCAQEfAQ2xBMgkpafN30SlsfdB9XPdIHw","e":"AQAB","kid":"r"},{"kty":"EC","x":"o7SOhPal946ap8biiX34FtpnDDX9cBe_rqgPYTJA29g","y":"Bk4gpMiQG_2CS_wX8TUDHUZrd_3RbjBHlKwapbD0z8M","crv":"P-256","kid":"e"},{"kty":"EC","x":"ufEQ52r0ykCcxo6OGy4DD2jW4NcxNR3W3ULUOsDf54jSU34dfqgZzwK-hIf0slXX","y":"bX72ITlJJ-h1jWege09SRe7XgjjON1t8hwwzC9b-PcRPKlwzLy-wlQ1yVajYyj-H","crv":"P-384","kid":"f"},{"crv":"Ed25519","x":"D8xXC4PhqeoZ31jP2fBNVQrlURwbuS8QltIXC1NbPBA","kty":"OKP","kid":"d"},{"kty":"oct","k":"qf2LB0J3zvFNfVGVkaJhbs9V4trznbXLMIfdLiGSMxQ","kid":"s"}]}"#
+
+priv const TOKENS: [str; 6] = [
+    "eyJhbGciOiJSUzI1NiIsImtpZCI6InIifQ.eyJpc3MiOiJtZSIsImF1ZCI6WyJ0aGVtIl0sImV4cCI6MjAwMDAwMDAwMH0.PUof2H3pa1_ZdfOSSH_6MDQd-gLWc-VWoz5K8gZuPZux72KS3JgeTFn8mRQuBU5ZByz1bcIrPfPwbj9L7uihHbM5B943t92msGDwGALjUE268eJv64HYeq0-lkaWYHGRb5P9HMKHA_1IkNKHYyG6Ns4_4cGLV0n1k0mr9mbkddK_riygzIBxtzAPFmMGPxqK7K05inrG2Mb52SR_TzqIEy-ED3EuGVnM49j_p6xGS1qsoFYtD_kTcqF9EvijlPR3T_1xbMu2jNzaeNqMi6OiLNVH19O0irTe46PKByi9GyDfRGKtkbnY3F2LFzk6ZUGliHLry_uI8kHG-nflKfekfA",
+    "eyJhbGciOiJQUzI1NiIsImtpZCI6InIifQ.eyJpc3MiOiJtZSIsImF1ZCI6WyJ0aGVtIl0sImV4cCI6MjAwMDAwMDAwMH0.ejpVlVPggEwVEMTo8ytfpzHXcCx1YOQDIlQvg62Byg2UDyS0XjBiW-i7XqPoNlMr3zkBzR9hXzQBp8AC4joh8c2MPdGx9hGy1GB9JwBns15ImcHmNwXBik7Y5EDyxGkFb6SUIWLhJ2IVMSAM_Bf7gUQ_aNA6fOwyrbpgj61-cSYPPM_djjT89pINoOaGbvK2Kgzv1Ln1iXJMEY2xIHvN7CKlzrfVQs2DErAzkVMQdRnw3yKJNfKqBCS82mXTxsx5zQyv3VnAkOaUxS42OQHdZlP53nhbRXxzxvjrmVsoLTjZBbWCbfYzwDPJ4WM82G6iAWAyWF5WeN1P2dx7xYLoqg",
+    "eyJhbGciOiJFUzI1NiIsImtpZCI6ImUifQ.eyJpc3MiOiJtZSIsImF1ZCI6WyJ0aGVtIl0sImV4cCI6MjAwMDAwMDAwMH0.L_ds8IRrovcbiweQ9Jjdm2F6KNVcBguvcCdWynpQWxSOb7HRWb9uwun9lz5yymXKUSzWPrbzhNDMYiOssG69Qw",
+    "eyJhbGciOiJFUzM4NCIsImtpZCI6ImYifQ.eyJpc3MiOiJtZSIsImF1ZCI6WyJ0aGVtIl0sImV4cCI6MjAwMDAwMDAwMH0.Eky7VYh8QTizotOn__vO-JUV7M5dN9AQ2VzyTFYXjlGIo0fGnLWTKZ_3saOAuAcKsar68IgvDrOWhVYoV6KgeZt4MJKnQbGukQEAi2zcT_2e09xWa0rqK1z0kPxP1Ing",
+    "eyJhbGciOiJFZERTQSIsImtpZCI6ImQifQ.eyJpc3MiOiJtZSIsImF1ZCI6WyJ0aGVtIl0sImV4cCI6MjAwMDAwMDAwMH0.Af7pZpP2a6vW_Vf8TMfLlT9RjRUDqE2ZggjHLxf15V_cmD4CFsEzzTFWDDH1g5g9ESwTR_DP3cOqkbTmym3tCw",
+    "eyJhbGciOiJIUzI1NiIsImtpZCI6InMifQ.eyJpc3MiOiJtZSIsImF1ZCI6WyJ0aGVtIl0sImV4cCI6MjAwMDAwMDAwMH0.DLGpZ42Ru0RkUROYBWa91DeQdYlviyUUADdT6tlnjds",
+]
+priv const CONFUSED: str = "eyJhbGciOiJIUzI1NiIsImtpZCI6InIifQ.eyJpc3MiOiJtZSIsImF1ZCI6WyJ0aGVtIl0sImV4cCI6MjAwMDAwMDAwMH0.3Jup-BMuZijF2H_c0n5iN4pQ2Iqp6QvrsPUjzvhYw_o"
+priv const UNSIGNED: str = "eyJhbGciOiJub25lIiwia2lkIjoiciJ9.eyJpc3MiOiJtZSIsImF1ZCI6WyJ0aGVtIl0sImV4cCI6MjAwMDAwMDAwMH0."
+
+priv fn jwt(move issuer: Option<str>, move audiences: Vec<str>) -> Checker fails { Bad } {
+    Checker.new([schema.Provider { id: "j", login: .Jwt { keys: KEYS, issuer, audiences, optional_kid: false } }])?
+}
+
+test "passwords as htpasswd writes them" {
+    let words: Vec<(str, str)> = [
+        ("$$2y$$05$$mTBSiofhQHyJhmkSgCPmCuTrMWtQeOCf7tg2UcZ5s3NhT5JUdUwyC", "päss word"),
+        ("$$apr1$$CCixkm70$$HBSi8xVaa6k/0.6iJkD8F/", "secret"),
+        ("{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=", "secret"),
+        // From the tests of OpenBSD's bcrypt.
+        ("$$2a$$05$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW", "U*U"),
+    ]
+    for (hash, word) in words {
+        assert hash_problem(hash) == ""
+        assert password_good(hash, word)
+        assert !password_good(hash, "$word ")
+        assert !password_good(hash, "")
+    }
+    assert hash_problem("plain") != "" && hash_problem("$$2y$$31$$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW") != ""
+}
+
+test "the basic scheme" {
+    let c = Checker.new([schema.Provider { id: "h", login: .Basic { users: [schema.Pair { key: "kim", value: "{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=" }] } }])?
+    assert c.check(0, .None, 5) == .Missing
+    assert c.check(0, .Some("Basic a2ltOnNlY3JldA=="), 5) == .Good
+    assert c.check(0, .Some("basic a2ltOnNlY3JldA=="), 6) == .Good
+    for bad in ["Basic a2ltOnNlY3JldB==", "Basic", "Basic ", "", "Basic ????", "Bearer a2ltOnNlY3JldA==", "Basic a2lt", "Basic Og=="] { assert c.check(0, .Some(bad.clone()), 5) == .Wrong }
+}
+
+test "signed tokens" {
+    let n: u64 = 0
+    for t in TOKENS {
+        let c = jwt(.Some("me"), ["x", "them"])?
+        if c.check(0, .Some("Bearer $t"), 1_900_000_000) != .Good { assert "$n" == "good" }
+        n += 1
+        // Known, but too old by then.
+        assert c.check(0, .Some("Bearer $t"), 2_000_000_000) == .Wrong
+        let parts = t.split(".")
+        assert c.check(0, .Some("Bearer ${parts[0]}.${parts[1]}A.${parts[2]}"), 1_900_000_000) == .Wrong
+        assert c.check(0, .Some("Bearer ${parts[0]}.${parts[1]}."), 1_900_000_000) == .Wrong
+        assert c.check(0, .Some("Bearer ${parts[0]}.${parts[1]}.AAAA"), 1_900_000_000) == .Wrong
+        let other = jwt(.Some("you"), [])?
+        assert other.check(0, .Some("Bearer $t"), 1_900_000_000) == .Wrong
+        let aud = jwt(.None, ["x"])?
+        assert aud.check(0, .Some("Bearer $t"), 1_900_000_000) == .Wrong
+    }
+    let c = jwt(.None, [])?
+    for bad in [CONFUSED.clone(), UNSIGNED.clone(), "", ".", "..", "a.b.c", "abc.def"] { assert c.check(0, .Some("Bearer $bad"), 1_900_000_000) == .Wrong }
+}

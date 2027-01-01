@@ -1,0 +1,183 @@
+/// Signed tokens (JWT) and the keys that check them (JWKS).
+namespace login
+
+/// A key and the one way it may be used. A token cannot choose another one.
+enum KeyKind {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    /// The curve and the point in its long form.
+    Ec { wide: bool, point: Vec<u8> },
+    Ed { key: Vec<u8> },
+    Secret { key: Vec<u8> },
+}
+
+struct Key { id: Option<str>, alg: Option<str>, kind: KeyKind }
+
+priv fn bytes_of(d: tape.Doc, at: u32, name: str) -> Option<Vec<u8>> {
+    let .Some(v) = d.get(at, name) else { return .None }
+    let .Some(text) = d.text(v) else { return .None }
+    plain_bytes(text)
+}
+
+priv fn plain_bytes(text: str) -> Option<Vec<u8>> {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '=' { end -= 1 }
+    let out = std.enc.base64_decode_vec(std.bytes.of_str(text[0..end]), .UrlNoPad) catch { _ => return .None }
+    .Some(out)
+}
+
+priv fn text_of(d: tape.Doc, at: u32, name: str) -> Option<str> { if d.get(at, name) is .Some(v) { d.text(v) } else { .None } }
+
+/// Reads a key set. Keys for encryption and of kinds that are not known are passed over.
+fn read_keys(text: str) -> Vec<Key> fails { Bad } {
+    let d = tape.Doc.parse_str(text) catch { _ => fail Bad { why: "it is not JSON" } }
+    let .Some(list) = d.get(0, "keys") else { fail Bad { why: "it has no 'keys'" } }
+    if !(d.kind(list) is .Arr) { fail Bad { why: "'keys' is not a list" } }
+    let out: Vec<Key> = []
+    let i = list + 1
+    while i < d.nodes[list.to_u64()].next {
+        let me = i
+        i = d.nodes[i.to_u64()].next
+        if !(d.kind(me) is .Obj) || (text_of(d, me, "use") ?? "sig") != "sig" { continue }
+        let kind: Option<KeyKind> = .None
+        match text_of(d, me, "kty") ?? "" {
+            "RSA" => if bytes_of(d, me, "n") is .Some(n) { if bytes_of(d, me, "e") is .Some(e) {
+                if !tls.rsa_key_ok(n, e) { fail Bad { why: "an RSA key is too small or not valid" } }
+                kind = .Some(.Rsa { n, e })
+            } },
+            "EC" => {
+                let curve = text_of(d, me, "crv") ?? ""
+                if curve == "P-256" || curve == "P-384" {
+                    let wide = curve == "P-384"
+                    let size: u64 = if wide { 48 } else { 32 }
+                    let point: Vec<u8> = [4]
+                    for name in ["x", "y"] { let part = bytes_of(d, me, name) ?? []; if part.len() != size { fail Bad { why: "a point has the wrong size" } }; point.append_copy(part) }
+                    kind = .Some(.Ec { wide, point })
+                }
+            }
+            "OKP" => if (text_of(d, me, "crv") ?? "") == "Ed25519" {
+                let key = bytes_of(d, me, "x") ?? []
+                if key.len() != 32 { fail Bad { why: "an Ed25519 key has the wrong size" } }
+                kind = .Some(.Ed { key })
+            },
+            "oct" => if bytes_of(d, me, "k") is .Some(key) {
+                if key.len() < 32 { fail Bad { why: "a shared secret has fewer than 32 bytes" } }
+                kind = .Some(.Secret { key })
+            },
+            _ => (),
+        }
+        if move kind is .Some(k) { out.push(Key { id: text_of(d, me, "kid"), alg: text_of(d, me, "alg"), kind: k }) }
+    }
+    if out.is_empty() { fail Bad { why: "it has no key for signatures" } }
+    out
+}
+
+priv fn digest(hash: tls.HashAlg, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match hash { .Sha256 => out.push_bytes(std.crypto.sha256(data)), .Sha384 => out.push_bytes(std.crypto.sha384(data)), .Sha512 => out.push_bytes(std.crypto.sha512(data)) }
+    out
+}
+
+/// Tokens carry the two numbers of a signature as they are. The check wants them in DER.
+priv fn der(sig: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let half = sig.len / 2
+    for part in [0u64, half] {
+        let at = part
+        while at + 1 < part + half && sig[at] == 0 { at += 1 }
+        let pad = sig[at] >= 0x80
+        body.push(2)
+        body.push((part + half - at + (if pad { 1 } else { 0 })).to_u8())
+        if pad { body.push(0) }
+        body.push_bytes(sig[at..part + half])
+    }
+    let out: Vec<u8> = [0x30, body.len().to_u8()]
+    out.append_copy(body)
+    out
+}
+
+priv fn signed(key: Key, alg: str, data: [u8], sig: [u8]) -> bool {
+    if key.alg is .Some(only) { if only != alg { return false } }
+    if alg.len() != 5 { return false }
+    match key.kind {
+        .Ed { key: k } => {
+            if alg != "EdDSA" || sig.len != 64 || k.len() != 32 { return false }
+            let bytes: [u8; 32] = [0; 32]
+            for i in 0u64..32 { bytes[i] = k[i] }
+            return std.crypto.ed25519_verify_bytes(bytes, data, sig) is .Valid
+        }
+        _ => (),
+    }
+    let hash: tls.HashAlg = match alg[2..5].clone() { "256" => .Sha256, "384" => .Sha384, "512" => .Sha512, _ => return false }
+    let sum = digest(hash, data)
+    match key.kind {
+        .Rsa { n, e } => {
+            if alg.starts_with("RS") { tls.rsa_pkcs1_verify(n, e, hash, sum, sig) catch { _ => return false }; return true }
+            if alg.starts_with("PS") { tls.rsa_pss_verify(n, e, hash, sum, sig) catch { _ => return false }; return true }
+            false
+        }
+        .Ec { wide, point } => {
+            if alg != (if wide { "ES384" } else { "ES256" }) || sig.len != (if wide { 96 } else { 64 }) { return false }
+            tls.ecdsa_verify(if wide { .P384 } else { .P256 }, point, sum, der(sig)) catch { _ => return false }
+            true
+        }
+        .Secret { key: k } => match alg {
+            "HS256" => std.crypto.hmac_sha256_verify(k, data, sig),
+            "HS384" => std.crypto.hmac_sha384_verify(k, data, sig),
+            "HS512" => std.crypto.hmac_sha512_verify(k, data, sig),
+            _ => false,
+        },
+        .Ed { .. } => false,
+    }
+}
+
+/// Seconds since 1970 in a claim, which may have a fraction.
+priv fn seconds(d: tape.Doc, name: str) -> Option<f64> {
+    let .Some(at) = d.get(0, name) else { return .None }
+    if !(d.kind(at) is .Int || d.kind(at) is .Float) { return .Some(std.f64.NAN) }
+    let v = std.num.parse_f64(std.text.from_utf8_lossy(d.raw(at))) catch { _ => return .Some(std.f64.NAN) }
+    .Some(v)
+}
+
+struct Rules { issuer: Option<str>, audiences: Vec<str>, optional_kid: bool }
+
+/// Gives the second until which the token is good, or nothing if it is not good now.
+fn token_good(keys: Vec<Key>, rules: Rules, token: str, now: u64) -> Option<u64> {
+    if token.len() > 16_384 { return .None }
+    let parts = token.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(head) = plain_bytes(parts[0]) else { return .None }
+    let .Some(claims) = plain_bytes(parts[1]) else { return .None }
+    let .Some(sig) = plain_bytes(parts[2]) else { return .None }
+    let h = tape.Doc.parse(move head) catch { _ => return .None }
+    if h.get(0, "crit") is .Some(_) { return .None }
+    let alg = text_of(h, 0, "alg") ?? ""
+    let kid = text_of(h, 0, "kid")
+    if kid is .None && !rules.optional_kid { return .None }
+    let data = std.bytes.of_str(token[0..parts[0].len() + 1 + parts[1].len()])
+    let good = false
+    for k in keys {
+        if kid is .Some(id) { if (k.id ?? "") != id { continue } }
+        if signed(k, alg, data, sig) { good = true; break }
+    }
+    if !good { return .None }
+    let c = tape.Doc.parse(move claims) catch { _ => return .None }
+    if !(c.kind(0) is .Obj) { return .None }
+    let t = now.to_f64()
+    let until = now + 300
+    if seconds(c, "exp") is .Some(end) {
+        if !(t < end) { return .None }
+        if end < until.to_f64() { until = std.num.max(end.to_u64(), now) }
+    }
+    if seconds(c, "nbf") is .Some(start) { if !(t >= start) { return .None } }
+    if rules.issuer is .Some(who) { if (text_of(c, 0, "iss") ?? "") != who || c.get(0, "iss") is .None { return .None } }
+    if !rules.audiences.is_empty() {
+        let .Some(at) = c.get(0, "aud") else { return .None }
+        let found = false
+        if c.kind(at) is .Arr {
+            let i = at + 1
+            while i < c.nodes[at.to_u64()].next { if c.kind(i) is .Str { if rules.audiences.contains(c.text(i) ?? "") { found = true } }; i = c.nodes[i.to_u64()].next }
+        } else if c.kind(at) is .Str { found = rules.audiences.contains(c.text(at) ?? "") }
+        if !found { return .None }
+    }
+    .Some(until)
+}

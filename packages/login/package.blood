@@ -1,0 +1,7 @@
+/// Checks names with passwords, and signed tokens. It does no I/O: `tls` declares `.Fs` for a
+/// function that is not used here.
+Package {
+    name: "login", version: "0.1.0", src: ".", caps: [.Fs]
+    test_caps: [.Env, .Fs, .Stdio, .Net, .Process, .Clock, .Random]
+    deps: [Dep { name: "tape" }, Dep { name: "gql" }, Dep { name: "schema" }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}
