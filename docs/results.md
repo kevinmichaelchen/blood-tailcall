@@ -79,11 +79,17 @@ Of the configurations that got no request: 52 cases have none, 14 are skipped by
 
 **Connections.** `tests/secure.ts` (29 checks) covers HTTPS, certificates that are not trusted, HTTP/2, proxies and gRPC, and `tests/tracing.ts` (43 checks) covers telemetry.
 
+The same cases with their settings in YAML and in JSON files (`FORMAT=yml`, `FORMAT=json`) fall into the same groups.
+
+**Linux.** `scripts/linux.sh` builds on Ubuntu 24.04 (arm64) and runs the unit tests and the tests with real connections there. All pass. x86-64 is untested.
+
 ## Hostile input
 
 - `tests/hostile.py`: broken and endless requests, recursive and huge queries, and upstreams that lie, hang, or send garbage. No crash, no hang, 91 MB at the end.
 - `tests/sharing.ts`: 164,240 overlapping requests from 100 clients, with failing upstreams and clients that leave early. No wrong answer.
 - `tests/leak.py`: a crafted body must not pass for another client's request and get that client's answer. Two bugs of this kind were found and fixed. The second one also mixed up replies of `@cache`, `httpCache` and `dedupe` in configurations with more than 128 hosts, and could do so for gRPC messages that differ in one byte.
+
+- Builds with AddressSanitizer and ThreadSanitizer reported nothing under the same traffic.
 
 This is testing, not a security review.
 

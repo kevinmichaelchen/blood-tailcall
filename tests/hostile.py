@@ -155,7 +155,7 @@ def main():
             "names": "{" + " ".join(f"n{i}" for i in range(19000)) + "}", "nul": "{ok{id\x00}}", "surrogate": "{raw(name:\"\\ud800\"){id}}",
         }.items():
             t = time.time(); got = ask(q, 10); took = time.time() - t
-            check(f"query {name}", "errors" in got and took < 2, (took, str(got)[:200]))
+            check(f"query {name}", "errors" in got and took < 2 * int(os.environ.get("SLOW", 1)), (took, str(got)[:200]))
         for name, body in {"deep json": b"[" * 900000, "deep object": b'{"a":' * 150000, "array": b"[]", "null": b"null", "number": b'{"query": 1}', "vars": b'{"query": "{ok{id}}", "variables": []}',
                            "not utf-8": b'{"query": "\xff"}', "empty": b""}.items():
             got = ask(body); check(f"body {name}", "errors" in got, got)

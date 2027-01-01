@@ -1,0 +1,26 @@
+amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
+
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
+
+// There is no hosted CI: these hooks are the gate. Set up once with
+// `mise trust && mise install && hk install --mise`.
+hooks {
+  // Under a second. Blood checks whole programs, which takes too long for every commit.
+  ["pre-commit"] {
+    stash = "none"
+    steps {
+      ["secrets"] { check = "gitleaks git --staged --no-banner --redact" }
+      ["merge-conflict"] = Builtins.check_merge_conflict
+      ["large-files"] = Builtins.check_added_large_files
+    }
+  }
+  // About a minute, and only when something changed that it could notice.
+  ["pre-push"] {
+    steps {
+      ["tests"] {
+        glob = List("packages/**", "tests/**", "scripts/**", "package.lock", "workspace.blood")
+        check = "scripts/check.sh"
+      }
+    }
+  }
+}

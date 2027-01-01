@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Tokens made for the tests, signed with keys that are used nowhere else"
+paths = ['''^packages/login/login_tests\.blood$''']

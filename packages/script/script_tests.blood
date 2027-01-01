@@ -183,9 +183,9 @@ test "nothing hangs, traps or spoils the engine" {
         let from = std.perf.now_ns()
         let got = said_json(mut e, "run", "{\"name\":\"$name\"}")
         let ms = (std.perf.now_ns() - from) / 1_000_000
-        // A test build is several times slower than a release, and the machine may be busy.
-        if ms > 400 { dbg((name.clone(), ms, got.clone())) }
-        assert ms < 1000
+        // A release takes up to 0.1 s on macOS and Linux. Tests are not optimised, and take 1.2 s on Linux.
+        if ms > 2000 { dbg((name.clone(), ms, got.clone())) }
+        assert ms < 4000
         assert name == "regex4" || name == "cycle" || (got.starts_with("! ") && got.len() > 2) || got == "null"
         assert said(mut e, "ping", name) == name
         let _ = e.take_logs()
