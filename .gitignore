@@ -1,0 +1,5 @@
+/blood-tailcall
+/bench/mock/mock
+.blood/
+node_modules/
+*.log

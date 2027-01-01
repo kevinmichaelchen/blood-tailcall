@@ -1,0 +1,374 @@
+/// JSON as a flat list of nodes that point into the original bytes.
+///
+/// Nothing is unescaped or converted while parsing, so a value can be copied from an upstream reply
+/// into a response as it is. Nodes are addressed by index, which lets other packages keep references
+/// to values without borrowing the document.
+namespace tape
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Null, False, True, Int, Float, Str, Arr, Obj }
+
+/// `start..end` is the source range: without quotes for strings, with brackets for containers.
+/// `next` is the index after the whole value. An object holds key, value, key, value.
+@derive(Copy)
+pub struct Node {
+    pub start: u32,
+    pub end: u32,
+    pub next: u32,
+    pub kind: Kind,
+    /// The string contains a backslash, so its bytes differ from its text.
+    pub escaped: bool = false,
+}
+
+pub struct Doc {
+    pub bytes: Vec<u8>,
+    pub nodes: Vec<Node>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Why { Syntax, TooDeep, TooBig, Utf8 }
+
+@derive(Copy, Eq, Show)
+pub struct Bad { pub at: u64, pub why: Why }
+
+pub const MAX_DEPTH: u64 = 128
+/// Offsets are 32 bits wide.
+pub const MAX_BYTES: u64 = 0xffff_0000
+
+pub fn Doc.new() -> Doc { Doc { bytes: [], nodes: [] } }
+
+/// Takes the bytes over and parses them. The root is node 0.
+pub fn Doc.parse(move bytes: Vec<u8>) -> Doc fails { Bad } {
+    let nodes: Vec<Node> = Vec.with_capacity(bytes.len() / 8 + 4)
+    parse_into(bytes.view_of(), mut nodes)?
+    Doc { bytes, nodes }
+}
+
+pub fn Doc.parse_str(s: str) -> Doc fails { Bad } { Doc.parse(std.bytes.of_str(s))? }
+
+pub fn Doc.raw(d: Doc, i: u32) -> [u8] from { d } {
+    let n = d.nodes[i.to_u64()]
+    d.bytes.view_of()[n.start.to_u64()..n.end.to_u64()]
+}
+
+/// The value as JSON text, with its quotes if it is a string.
+pub fn Doc.json(d: Doc, i: u32) -> [u8] from { d } {
+    let n = d.nodes[i.to_u64()]
+    let pad: u64 = if n.kind is .Str { 1 } else { 0 }
+    d.bytes.view_of()[n.start.to_u64() - pad..n.end.to_u64() + pad]
+}
+
+@inline pub fn Doc.kind(d: Doc, i: u32) -> Kind { d.nodes[i.to_u64()].kind }
+
+/// The value of a member, or `None` if `i` is not an object or has no such key. The last one wins.
+@overflow(wrap)
+pub fn Doc.get(d: Doc, i: u32, key: [u8]) -> Option<u32> {
+    let n = d.nodes[i.to_u64()]
+    if !(n.kind is .Obj) { return .None }
+    let bytes = d.bytes.view_of()
+    let want = key.len()
+    let found: Option<u32> = .None
+    let at = i + 1
+    while at < n.next {
+        let k = d.nodes[at.to_u64()]
+        let s = k.start.to_u64()
+        let e = k.end.to_u64()
+        if k.escaped {
+            if std.bytes.cmp(unescape(bytes[s..e]), key) is .Equal { found = .Some(at + 1) }
+        } else if e - s == want && same(bytes, s, key) {
+            found = .Some(at + 1)
+        }
+        at = d.nodes[(at + 1).to_u64()].next
+    }
+    found
+}
+
+@inline
+@overflow(wrap)
+priv fn same(bytes: [u8], at: u64, key: [u8]) -> bool {
+    let i: u64 = 0
+    while i < key.len() {
+        if bytes[at + i] != key[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// Follows member names, and indexes for arrays.
+pub fn Doc.path(d: Doc, i: u32, path: [str]) -> Option<u32> {
+    let at = i
+    for p in path {
+        if d.kind(at) is .Arr {
+            let want = std.num.parse_u64(p) catch { _ => return .None }
+            let .Some(v) = d.at(at, want) else { return .None }
+            at = v
+        } else {
+            let .Some(v) = d.get(at, p) else { return .None }
+            at = v
+        }
+    }
+    .Some(at)
+}
+
+pub fn Doc.at(d: Doc, i: u32, index: u64) -> Option<u32> {
+    let end = d.nodes[i.to_u64()].next
+    let at = i + 1
+    let k: u64 = 0
+    while at < end {
+        if k == index { return .Some(at) }
+        at = d.nodes[at.to_u64()].next
+        k += 1
+    }
+    .None
+}
+
+/// The text of a string, or `None` for any other kind.
+pub fn Doc.text(d: Doc, i: u32) -> Option<str> {
+    let n = d.nodes[i.to_u64()]
+    if !(n.kind is .Str) { return .None }
+    let raw = d.raw(i)
+    .Some(if n.escaped { std.text.from_utf8_lossy(unescape(raw)) } else { std.text.from_utf8_lossy(raw) })
+}
+
+@inline
+priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+
+/// The first quote, backslash or control byte at or after `from`.
+@overflow(wrap)
+priv fn string_stop(d: [u8], from: u64) -> u64 {
+    let at = from
+    let n = d.len()
+    while n - at >= 16 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(d, at)
+        let m: u32 = ((v < 32u8) | (v == 34u8) | (v == 92u8)).bitmask() & 0xffffu32
+        if m != 0 { return at + m.trailing_zeros().to_u64() }
+        at += 16
+    }
+    while at < n {
+        let b = d[at]
+        if b < 32 || b == 34 || b == 92 { return at }
+        at += 1
+    }
+    n
+}
+
+priv fn syntax(at: u64) -> Bad { Bad { at, why: .Syntax } }
+
+/// Appends the nodes of the one value in `src`. Uses no recursion, so depth costs no stack.
+@overflow(wrap)
+pub fn parse_into(src: [u8], mut nodes: Vec<Node>) fails { Bad } {
+    let n = src.len()
+    if n > MAX_BYTES { fail Bad { at: 0, why: .TooBig } }
+    std.bytes.validate_utf8(src) catch { std.Malformed { at } => fail Bad { at, why: .Utf8 } }
+    let open: Vec<u32> = []
+    let at: u64 = 0
+    // Each turn reads one value, then closes containers and steps over commas.
+    while true {
+        while at < n && is_ws(src[at]) { at += 1 }
+        if at >= n { fail syntax(at) }
+        let me = nodes.len().to_u32()
+        let b = src[at]
+        let opened = false
+        if b == '"' {
+            at = string(src, at, mut nodes)?
+        } else if b == '{' || b == '[' {
+            if open.len() >= MAX_DEPTH { fail Bad { at, why: .TooDeep } }
+            let kind: Kind = if b == '{' { .Obj } else { .Arr }
+            nodes.push(Node { start: at.to_u32(), end: 0, next: 0, kind })
+            open.push(me)
+            at += 1
+            while at < n && is_ws(src[at]) { at += 1 }
+            if at >= n { fail syntax(at) }
+            let close: u8 = if b == '{' { '}' } else { ']' }
+            opened = src[at] != close
+        } else if b == '-' || (b >= '0' && b <= '9') {
+            at = number(src, at, mut nodes)?
+        } else if b == 't' {
+            at = word(src, at, b"true", .True, mut nodes)?
+        } else if b == 'f' {
+            at = word(src, at, b"false", .False, mut nodes)?
+        } else if b == 'n' {
+            at = word(src, at, b"null", .Null, mut nodes)?
+        } else {
+            fail syntax(at)
+        }
+        let first = opened
+        // Move to the next value, closing everything that ends here.
+        while true {
+            if open.is_empty() {
+                while at < n && is_ws(src[at]) { at += 1 }
+                if at != n { fail syntax(at) }
+                return
+            }
+            let top = open[open.len() - 1].to_u64()
+            let obj = nodes[top].kind is .Obj
+            while at < n && is_ws(src[at]) { at += 1 }
+            if at >= n { fail syntax(at) }
+            let close: u8 = if obj { '}' } else { ']' }
+            if !first {
+                if src[at] == close {
+                    at += 1
+                    nodes[top].end = at.to_u32()
+                    nodes[top].next = nodes.len().to_u32()
+                    open.truncate(open.len() - 1)
+                    continue
+                }
+                if src[at] != ',' { fail syntax(at) }
+                at += 1
+                while at < n && is_ws(src[at]) { at += 1 }
+                if at >= n { fail syntax(at) }
+            }
+            if obj {
+                if src[at] != '"' { fail syntax(at) }
+                at = string(src, at, mut nodes)?
+                while at < n && is_ws(src[at]) { at += 1 }
+                if at >= n || src[at] != ':' { fail syntax(at) }
+                at += 1
+            }
+            break
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn string(src: [u8], quote: u64, mut nodes: Vec<Node>) -> u64 fails { Bad } {
+    let n = src.len()
+    let at = quote + 1
+    let escaped = false
+    while true {
+        at = string_stop(src, at)
+        if at >= n { fail syntax(at) }
+        let b = src[at]
+        if b == '"' { break }
+        if b != 92 { fail syntax(at) }
+        escaped = true
+        if at + 1 >= n { fail syntax(at) }
+        let e = src[at + 1]
+        if e == 'u' {
+            if at + 6 > n { fail syntax(at) }
+            for k in at + 2..at + 6 { if hex(src[k]) > 15 { fail syntax(k) } }
+            at += 6
+        } else {
+            if !(e == '"' || e == 92 || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') { fail syntax(at) }
+            at += 2
+        }
+    }
+    nodes.push(Node { start: (quote + 1).to_u32(), end: at.to_u32(), next: nodes.len().to_u32() + 1, kind: .Str, escaped })
+    at + 1
+}
+
+@overflow(wrap)
+priv fn number(src: [u8], from: u64, mut nodes: Vec<Node>) -> u64 fails { Bad } {
+    let n = src.len()
+    let at = from
+    let kind: Kind = .Int
+    if src[at] == '-' { at += 1 }
+    if at >= n { fail syntax(at) }
+    if src[at] == '0' { at += 1 } else {
+        let s = at
+        while at < n && is_digit(src[at]) { at += 1 }
+        if at == s { fail syntax(at) }
+    }
+    if at < n && src[at] == '.' {
+        kind = .Float
+        at += 1
+        let s = at
+        while at < n && is_digit(src[at]) { at += 1 }
+        if at == s { fail syntax(at) }
+    }
+    if at < n && (src[at] == 'e' || src[at] == 'E') {
+        kind = .Float
+        at += 1
+        if at < n && (src[at] == '+' || src[at] == '-') { at += 1 }
+        let s = at
+        while at < n && is_digit(src[at]) { at += 1 }
+        if at == s { fail syntax(at) }
+    }
+    nodes.push(Node { start: from.to_u32(), end: at.to_u32(), next: nodes.len().to_u32() + 1, kind })
+    at
+}
+
+@inline
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn word(src: [u8], from: u64, want: [u8], kind: Kind, mut nodes: Vec<Node>) -> u64 fails { Bad } {
+    if src.len() - from < want.len() || !same(src, from, want) { fail syntax(from) }
+    let end = from + want.len()
+    nodes.push(Node { start: from.to_u32(), end: end.to_u32(), next: nodes.len().to_u32() + 1, kind })
+    end
+}
+
+/// The digit's value, or a number above 15.
+pub fn hex(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+    else { 255 }
+}
+
+priv fn hex4(s: [u8], at: u64) -> u32 {
+    hex(s[at]) * 4096 + hex(s[at + 1]) * 256 + hex(s[at + 2]) * 16 + hex(s[at + 3])
+}
+
+/// The text of a string that `parse_into` accepted. Half of a surrogate pair becomes U+FFFD.
+pub fn unescape(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let at: u64 = 0
+    let n = s.len()
+    while at < n {
+        let stop = at
+        while stop < n && s[stop] != 92 { stop += 1 }
+        out.push_bytes(s[at..stop])
+        at = stop
+        if at + 1 >= n { break }
+        let e = s[at + 1]
+        at += 2
+        match e {
+            'n' => out.push(10),
+            't' => out.push(9),
+            'r' => out.push(13),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'u' => {
+                if at + 4 > n { break }
+                let c = hex4(s, at)
+                at += 4
+                if c >= 0xd800 && c < 0xdc00 && at + 6 <= n && s[at] == 92 && s[at + 1] == 'u' {
+                    let low = hex4(s, at + 2)
+                    if low >= 0xdc00 && low < 0xe000 {
+                        c = 0x10000 + (c - 0xd800) * 1024 + (low - 0xdc00)
+                        at += 6
+                    }
+                }
+                if c >= 0xd800 && c < 0xe000 { c = 0xfffd }
+                let _ = out.push_scalar(c)
+            }
+            _ => out.push(e),
+        }
+    }
+    out
+}
+
+/// Appends `s` with everything JSON needs escaped, without the quotes around it.
+pub fn push_escaped(mut out: std.bytes.Bytes, s: [u8]) {
+    let at: u64 = 0
+    while at < s.len() {
+        let stop = string_stop(s, at)
+        out.push_bytes(s[at..stop])
+        if stop >= s.len() { return }
+        let b = s[stop]
+        if b == '"' || b == 92 { out.push_byte(92); out.push_byte(b) }
+        else if b == 10 { out.push_str("\\n") }
+        else {
+            out.push_str("\\u")
+            out.push_hex(b.to_u64(), 4, .Lower)
+        }
+        at = stop + 1
+    }
+}
+
+pub fn push_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    push_escaped(mut out, s)
+    out.push_byte('"')
+}

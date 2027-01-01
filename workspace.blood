@@ -1,0 +1,5 @@
+/// One package per layer, so that each builds and tests on its own.
+Workspace {
+    members: ["packages/*"]
+    toolchain: "0.0.28"
+}

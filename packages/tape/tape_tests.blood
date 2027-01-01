@@ -1,0 +1,61 @@
+namespace tape
+
+priv fn ok(s: str) -> bool { try { let _ = Doc.parse_str(s)?; true } catch { _ => false } }
+
+test "accepts valid JSON and refuses the rest" {
+    for s in ["1", "-0", "1.5e+3", "\"\"", "[]", "{}", " [1, 2 ] ", "{\"a\":[{}],\"b\":null}", "true", r#""\u00e9\n""#] {
+        assert ok(s)
+    }
+    for s in ["", " ", "01", "1.", "-", "1e", "[1,]", "[,1]", "{\"a\"}", "{\"a\":}", "{a:1}", "[1 2]", "nul", "nulls", "\"", r#""\x""#, r#""\u12g4""#, "[", "]", "{\"a\":1,}", "1 1", "\"\n\"", "[}", "{]"] {
+        assert !ok(s)
+    }
+}
+
+test "members, paths and text" {
+    let d = Doc.parse_str(r#"{"a":{"b":[10,{"c":"x\ny"}]},"a\u0062":1,"z":2,"z":3}"#)?
+    assert d.text(d.path(0, ["a", "b", "1", "c"]) ?? 0) == .Some("x\ny")
+    assert d.raw(d.path(0, ["a", "b", "0"]) ?? 0).to_vec() == b"10".to_vec()
+    assert d.get(0, "ab") is .Some(_)
+    assert d.raw(d.get(0, "z") ?? 0).to_vec() == b"3".to_vec()
+    assert d.path(0, ["a", "b", "9"]) is .None
+    assert d.path(0, ["a", "b", "x"]) is .None
+    assert d.get(d.get(0, "z") ?? 0, "q") is .None
+}
+
+test "depth is limited" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..200 { deep.push_byte('[') }
+    let why: Option<Why> = try { let _ = Doc.parse(deep.view_of().to_vec())?; .None } catch { Bad { why, .. } => .Some(why) }
+    assert why == .Some(Why.TooDeep)
+}
+
+test "surrogate pairs and lone halves" {
+    assert unescape(r#"\ud83d\ude00"#) == std.bytes.of_str("😀")
+    assert unescape(r#"\ud83d"#) == std.bytes.of_str("\u{fffd}")
+    assert unescape(r#"\ud83dx"#) == std.bytes.of_str("\u{fffd}x")
+}
+
+test "escaping round-trips" {
+    let out = std.bytes.Bytes.new()
+    push_string(mut out, "a\"b\\c\nd\u{1}é")
+    let d = Doc.parse(out.view_of().to_vec())?
+    assert d.text(0) == .Some("a\"b\\c\nd\u{1}é")
+}
+
+test "damaged input never traps" {
+    let seed = std.bytes.of_str(r#"{"a":[1,-2.5e3,"x\u00e9y",{"b":null,"c":[true,false]}],"d":"é"}"#)
+    let rng = std.rand.seeded(7)
+    for _ in 0..20000 {
+        let s = seed.clone()
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(s.len())
+            s[at] = rng.below(256).to_u8()
+        }
+        s.truncate(rng.below(s.len() + 1))
+        try {
+            let d = Doc.parse(s)?
+            let _ = d.get(0, "a")
+            let _ = d.path(0, ["a", "2"])
+        } catch { _ => () }
+    }
+}

@@ -1,0 +1,40 @@
+# Plan
+
+**Recommendation: go**, as an experiment. Blood has the hard parts (sockets, HTTP parsing, threads), the missing part is GraphQL itself, and Tailcall left clear room to be both safer and closer to the specification.
+
+## Design
+
+One event loop per CPU core. Each loop owns its client connections, upstream connections and cached query plans, so loops share nothing and take no locks.
+
+| Package | Holds | Does no I/O |
+|---|---|---|
+| `tape` | JSON as a flat list of nodes that point into the original bytes | yes |
+| `gql` | GraphQL lexer and parser, for schemas and queries | yes |
+| `schema` | Turns config files into a checked schema. Directives, templates, N+1 detection | yes |
+| `engine` | Validates queries, plans them, says which upstream calls are needed, writes the response | yes |
+| `server` | The event loop: clients, upstreams, timeouts, limits | no |
+| `cli` | `start` and `check` | no |
+
+`engine` never touches a socket. It hands out upstream requests and takes back replies, so it can be tested without a network.
+
+Why it could be fast: query plans are cached, upstream JSON is never turned into a tree of objects, and scalar values are copied from the upstream bytes straight into the response.
+
+## First scope
+
+- GraphQL queries and mutations: variables, fragments, aliases, `@skip`, `@include`, introspection, full validation.
+- `@server`, `@upstream`, `@http` (GET and others, URL templates, `query`, `headers`, `body`, `batchKey` on GET, `dedupe`), constant and templated `@expr`.
+- `check`, with N+1 detection.
+- Anything else in a config is an error that names the directive or option.
+
+Not in this milestone: unions and interfaces, `https://` upstreams, subscriptions, and everything marked "Later" in [research.md](research.md).
+
+## Steps
+
+1. Packages `tape`, `gql`, `schema`, `engine` with unit tests and random-input tests.
+2. `server` and `cli`.
+3. Run the same requests against Tailcall 1.6.14 and this server, and compare.
+4. Measure both with the same local upstream.
+
+## When to stop
+
+Stop if the event loop cannot beat Tailcall on the simple `posts` query, or if hostile input can still crash the server after a fix attempt.
