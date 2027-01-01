@@ -61,4 +61,8 @@ bun tests/conformance/config.ts $PWD/blood-tailcall $TAILCALL CONFIG_DIRECTORY
 
 `blood check` and `blood lint` need the package names too. Without them they stop at the command line tool inside BloodJS, which we give no permissions. For the same reason `blood test` ends with `refused=17` although every test passes.
 
-`bench/graphql-benchmarks.graphql` comes from [tailcallhq/graphql-benchmarks](https://github.com/tailcallhq/graphql-benchmarks). Tailcall's test cases are (c) Tailcall Inc., Apache-2.0. They are read from a clone and not copied here. Licences of what is built into the binary: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+`bench/graphql-benchmarks.graphql` comes from [tailcallhq/graphql-benchmarks](https://github.com/tailcallhq/graphql-benchmarks). Tailcall's test cases are (c) Tailcall Inc., Apache-2.0. They are read from a clone and not copied here.
+
+## Licence
+
+[MIT](LICENSE). Licences of what is built into the binary: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
