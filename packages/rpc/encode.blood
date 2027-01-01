@@ -1,0 +1,411 @@
+/// JSON to protobuf. Accepts and refuses the same input as Tailcall's library.
+namespace rpc
+
+/// `slots` is a stack: a message puts the node of each of its fields on top.
+struct Encoder { out: std.bytes.Bytes, slots: Vec<u32> = [] }
+
+/// Converts a JSON value to a message. Members that the message does not have are ignored.
+pub fn Registry.encode(r: Registry, message: u32, doc: tape.Doc, node: u32) -> Vec<u8> fails { Bad } {
+    let e = Encoder { out: std.bytes.Bytes.new() }
+    r.encode_root(mut e, message, doc, node)?
+    e.out.into_vec()
+}
+
+/// The same with the gRPC header in front, which saves a copy.
+pub fn Registry.encode_frame(r: Registry, message: u32, doc: tape.Doc, node: u32) -> Vec<u8> fails { Bad } {
+    let e = Encoder { out: std.bytes.Bytes.new() }
+    e.out.resize(5, 0)
+    r.encode_root(mut e, message, doc, node)?
+    let size = e.out.len() - 5
+    if size > 0xffff_ffff { fail bad("the request is too big") }
+    e.out.put_u32_be(1, size.to_u32())
+    e.out.into_vec()
+}
+
+fn Registry.encode_root(r: Registry, mut e: Encoder, message: u32, doc: tape.Doc, node: u32) fails { Bad } {
+    r.usable(message)?
+    if node.to_u64() >= doc.nodes.len() { fail bad("there is no input") }
+    r.encode_message(mut e, message, doc, node) catch {
+        Bad { msg } => fail bad("Failed to parse input according to type ${r.messages[message.to_u64()].name}: $msg")
+    }
+}
+
+priv fn bytes_of(doc: tape.Doc, node: u32) -> Vec<u8> {
+    let raw = doc.raw(node)
+    if doc.nodes[node.to_u64()].escaped { tape.unescape(raw) } else { raw.to_vec() }
+}
+
+/// What the value is, for messages.
+priv fn shown(doc: tape.Doc, node: u32) -> str {
+    match doc.kind(node) {
+        .Null => "null",
+        .Arr => "a list",
+        .Obj => "an object",
+        _ => if doc.json(node).len() > 60 { "this" } else { std.text.from_utf8_lossy(doc.json(node)) },
+    }
+}
+
+priv fn expected(want: str, doc: tape.Doc, node: u32) -> Bad { bad("expected $want, found ${shown(doc, node)}") }
+
+/// Writes the fields of a message, without a length.
+fn Registry.encode_message(r: Registry, mut e: Encoder, id: u32, doc: tape.Doc, node: u32) fails { Bad } {
+    let m = r.messages[id.to_u64()]
+    if !(m.special is .No) { return r.encode_special(mut e, m.special, doc, node)? }
+    if !(doc.kind(node) is .Obj) { fail expected("an object", doc, node) }
+    let base = e.slots.len()
+    let n = m.fields.len()
+    for _ in 0..n + m.oneofs.len() { e.slots.push(NONE) }
+    let end = doc.nodes[node.to_u64()].next
+    let at = node + 1
+    while at < end {
+        let key = at
+        let value = at + 1
+        at = doc.nodes[value.to_u64()].next
+        let found = if doc.nodes[key.to_u64()].escaped { m.by_name.lookup_bytes(tape.unescape(doc.raw(key))) } else { m.by_name.lookup_bytes(doc.raw(key)) }
+        let .Some(i) = found else { continue }
+        let f = m.fields[i.to_u64()]
+        let slot = base + i.to_u64()
+        if doc.kind(value) is .Null {
+            // For a message, null is the same as nothing. For a scalar it is the default value, which
+            // counts as set where that makes a difference.
+            if f.kind is .Message {
+                if f.repeated || f.map || !(r.messages[f.of.to_u64()].special is .Value) { continue }
+            } else if !f.presence { e.slots[slot] = NONE; continue }
+        }
+        if f.oneof != NONE {
+            let member = base + n + f.oneof.to_u64()
+            if e.slots[member] != NONE { fail bad("multiple fields provided for oneof '${m.oneofs[f.oneof.to_u64()]}'") }
+            e.slots[member] = i
+        }
+        e.slots[slot] = value
+    }
+    for i in 0..n {
+        let value = e.slots[base + i]
+        if value == NONE { continue }
+        let f = m.fields[i]
+        r.encode_field(mut e, f, doc, value) catch { Bad { msg } => fail bad(inside(f.name, msg)) }
+    }
+    e.slots.truncate(base)
+}
+
+/// Builds `a.b.c: message` from the inside out.
+priv fn inside(name: str, msg: str) -> str { if msg.starts_with("'") { "'$name.${msg[1..msg.len()]}" } else { "'$name': $msg" } }
+
+fn Registry.encode_field(r: Registry, mut e: Encoder, f: Field, doc: tape.Doc, node: u32) fails { Bad } {
+    if doc.kind(node) is .Null && !(f.kind is .Message) { return r.encode_default(mut e, f) }
+    if f.map { return r.encode_map(mut e, f, doc, node)? }
+    if !f.repeated { return r.encode_value(mut e, f, doc, node, !f.presence)? }
+    if !(doc.kind(node) is .Arr) { fail expected("a list", doc, node) }
+    let end = doc.nodes[node.to_u64()].next
+    let at = node + 1
+    if at >= end { return }
+    let from: u64 = 0
+    if f.packed {
+        push_key(mut e.out, f.number, BYTES)
+        from = open(mut e.out)
+    }
+    while at < end {
+        if f.packed { push_scalar(mut e.out, f.kind, r.number(f.kind, f.of, doc, at)?) } else { r.encode_value(mut e, f, doc, at, false)? }
+        at = doc.nodes[at.to_u64()].next
+    }
+    if f.packed { close(mut e.out, from) }
+}
+
+/// Writes a default value that has to be there.
+fn Registry.encode_default(r: Registry, mut e: Encoder, f: Field) {
+    if f.kind is .String | .Bytes { push_field(mut e.out, f.number, []); return }
+    push_key(mut e.out, f.number, wire_of(f.kind))
+    push_scalar(mut e.out, f.kind, if f.kind is .Enum { r.enums[f.of.to_u64()].values[0].number.to_i64().to_u64() } else { 0 })
+}
+
+/// Writes one value with its key. `skip` leaves out the default value.
+fn Registry.encode_value(r: Registry, mut e: Encoder, f: Field, doc: tape.Doc, node: u32, skip: bool) fails { Bad } {
+    match f.kind {
+        .Message => {
+            push_key(mut e.out, f.number, if f.group { GROUP } else { BYTES })
+            if f.group {
+                r.encode_message(mut e, f.of, doc, node)?
+                push_key(mut e.out, f.number, GROUP_END)
+            } else {
+                let from = open(mut e.out)
+                r.encode_message(mut e, f.of, doc, node)?
+                close(mut e.out, from)
+            }
+        }
+        .String | .Bytes => encode_text(mut e.out, f.number, f.kind, doc, node, skip)?,
+        _ => {
+            let v = r.number(f.kind, f.of, doc, node)?
+            let zero = match f.kind {
+                .Double => v << 1 == 0,
+                .Float => v << 33 == 0,
+                .Enum => v.to_i32() == r.enums[f.of.to_u64()].values[0].number,
+                _ => v == 0,
+            }
+            if skip && zero { return }
+            push_key(mut e.out, f.number, wire_of(f.kind))
+            push_scalar(mut e.out, f.kind, v)
+        }
+    }
+}
+
+priv fn encode_text(mut out: std.bytes.Bytes, number: u32, kind: Kind, doc: tape.Doc, node: u32, skip: bool) fails { Bad } {
+    let n = doc.nodes[node.to_u64()]
+    if !(n.kind is .Str) { fail expected(if kind is .String { "a string" } else { "a base64-encoded string" }, doc, node) }
+    if n.start == n.end { if !skip { push_field(mut out, number, []) }; return }
+    if kind is .Bytes { push_field(mut out, number, parse_base64(bytes_of(doc, node))?) }
+    else if n.escaped { push_field(mut out, number, bytes_of(doc, node)) }
+    else { push_field(mut out, number, doc.raw(node)) }
+}
+
+/// Both alphabets, with or without padding.
+priv fn parse_base64(s: [u8]) -> Vec<u8> fails { Bad } {
+    let end = s.len()
+    while end > 0 && s.len() - end < 2 && s[end - 1] == '=' { end -= 1 }
+    let url = false
+    for b in s[0..end] {
+        if b == '=' { fail bad("invalid base64") }
+        if b == '-' || b == '_' { url = true }
+    }
+    std.enc.base64_decode_vec_with(s[0..end], if url { .UrlNoPad } else { .StandardNoPad }, .Lenient) catch { _ => fail bad("invalid base64") }
+}
+
+/// Writes a number that `Registry.number` returned.
+@overflow(wrap)
+priv fn push_scalar(mut out: std.bytes.Bytes, kind: Kind, v: u64) {
+    match kind {
+        .Double | .Fixed64 | .Sfixed64 => out.push_u64_le(v),
+        .Float | .Fixed32 | .Sfixed32 => out.push_u32_le(v.to_u32()),
+        .Sint32 | .Sint64 => push_varint(mut out, v << 1 ^ (v.to_i64() >> 63).to_u64()),
+        _ => push_varint(mut out, v),
+    }
+}
+
+/// The bits of a number, a bool or an enum. Negative numbers have all 64 bits.
+fn Registry.number(r: Registry, kind: Kind, of: u32, doc: tape.Doc, node: u32) -> u64 fails { Bad } {
+    let k = doc.kind(node)
+    match kind {
+        .Bool => {
+            if !(k is .True | .False) { fail expected("a boolean", doc, node) }
+            if k is .True { 1 } else { 0 }
+        }
+        .Enum => {
+            let e = r.enums[of.to_u64()]
+            let null = e.name == "google.protobuf.NullValue"
+            if k is .Null && null { return 0 }
+            if k is .Str {
+                let name = bytes_of(doc, node)
+                let .Some(v) = e.by_name.lookup_bytes(name) else { fail bad("unrecognized enum value ${shown(doc, node)}") }
+                return v.to_i64().to_u64()
+            }
+            if !(k is .Int) || null { fail expected(if null { "null" } else { "a string or integer" }, doc, node) }
+            integer(.Int32, doc, node)?
+        }
+        .Double => std.f64.to_bits(float(doc, node)?),
+        .Float => {
+            let text = k is .Str
+            let v = if text { parse_f32(bytes_of(doc, node))? } else {
+                let wide = float(doc, node)?
+                if wide > std.f32.MAX.to_f64() || wide < std.f32.MIN.to_f64() { fail bad("float value out of range") }
+                wide.to_f32()
+            }
+            std.f32.to_bits(v).to_u64()
+        }
+        _ => integer(kind, doc, node)?,
+    }
+}
+
+priv fn parse_f32(s: [u8]) -> f32 fails { Bad } { std.num.parse_f32_bytes(s) catch { _ => fail bad("invalid float literal") } }
+
+priv fn float(doc: tape.Doc, node: u32) -> f64 fails { Bad } {
+    match doc.kind(node) {
+        .Int | .Float => {
+            let v = std.num.parse_f64_bytes(doc.raw(node)) catch { _ => fail bad("invalid float literal") }
+            if !std.f64.is_finite(v) { fail bad("number out of range") }
+            v
+        }
+        .Str => std.num.parse_f64_bytes(bytes_of(doc, node)) catch { _ => fail bad("invalid float literal") },
+        _ => fail expected("a number", doc, node),
+    }
+}
+
+/// An integer as a number, a number without a fraction (`1e3`), or a string.
+priv fn integer(kind: Kind, doc: tape.Doc, node: u32) -> u64 fails { Bad } {
+    match doc.kind(node) {
+        .Str => parse_integer(kind, bytes_of(doc, node))?,
+        .Int | .Float => {
+            // Only a number beyond 64 bits is read as a float, and so is `-0`.
+            let raw = doc.raw(node)
+            if doc.kind(node) is .Int && std.bytes.cmp(raw, "-0") != .Equal && fits(raw) { return parse_integer(kind, raw)? }
+            let v = float(doc, node)?
+            if v % 1.0 != 0.0 { fail bad("expected integer value, found ${shown(doc, node)}") }
+            from_float(kind, v)?
+        }
+        _ => fail expected("an integer", doc, node),
+    }
+}
+
+priv fn fits(s: [u8]) -> bool {
+    if s.len() < 19 { return true }
+    let text = std.text.from_utf8_lossy(s)
+    try { if s[0] == '-' { let _ = std.num.parse_i64(text)? } else { let _ = std.num.parse_u64(text)? }; true } catch { std.Malformed { .. } => false, std.Overflow => false }
+}
+
+priv fn from_float(kind: Kind, v: f64) -> u64 fails { Bad } {
+    let (lo, hi): (f64, f64) = match kind {
+        .Int32 | .Sint32 | .Sfixed32 => (-2147483648.0, 2147483647.0),
+        .Uint32 | .Fixed32 => (0.0, 4294967295.0),
+        .Int64 | .Sint64 | .Sfixed64 => (-9223372036854775808.0, 9223372036854775807.0),
+        _ => (0.0, 18446744073709551615.0),
+    }
+    if v < lo || v > hi { fail bad("number out of range") }
+    if lo < 0.0 { v.to_i64().to_u64() } else { v.to_u64() }
+}
+
+priv fn parse_integer(kind: Kind, s: [u8]) -> u64 fails { Bad } {
+    let text = std.text.from_utf8_lossy(s)
+    try {
+        match kind {
+            .Int32 | .Sint32 | .Sfixed32 => std.num.parse_i32(text)?.to_i64().to_u64(),
+            .Uint32 | .Fixed32 => std.num.parse_u32(text)?.to_u64(),
+            .Int64 | .Sint64 | .Sfixed64 => std.num.parse_i64(text)?.to_u64(),
+            _ => std.num.parse_u64(text)?,
+        }
+    } catch {
+        std.Overflow => fail bad("out of range: '${clip(text)}'"),
+        std.Malformed { .. } => fail bad("not an integer: '${clip(text)}'")
+    }
+}
+
+priv fn clip(s: str) -> str { if s.len() > 60 { s[0..s.floor_char_boundary(60)].clone() } else { s.clone() } }
+
+fn Registry.encode_map(r: Registry, mut e: Encoder, f: Field, doc: tape.Doc, node: u32) fails { Bad } {
+    if !(doc.kind(node) is .Obj) { fail expected("an object", doc, node) }
+    let m = r.messages[f.of.to_u64()]
+    let key = m.fields[0]
+    let value = m.fields[1]
+    let end = doc.nodes[node.to_u64()].next
+    let at = node + 1
+    while at < end {
+        push_key(mut e.out, f.number, BYTES)
+        let from = open(mut e.out)
+        if key.kind is .String { encode_text(mut e.out, 1, .String, doc, at, !key.presence)? }
+        else {
+            let text = bytes_of(doc, at)
+            let v = if !(key.kind is .Bool) { parse_integer(key.kind, text)? }
+                else if text == b"true".to_vec() { 1 }
+                else if text == b"false".to_vec() { 0 }
+                else { fail bad("the key of this map must be true or false") }
+            if v != 0 || key.presence {
+                push_key(mut e.out, 1, wire_of(key.kind))
+                push_scalar(mut e.out, key.kind, v)
+            }
+        }
+        let inner = at + 1
+        r.encode_value(mut e, value, doc, inner, !value.presence)?
+        close(mut e.out, from)
+        at = doc.nodes[inner.to_u64()].next
+    }
+}
+
+/// The types with a JSON form of their own.
+fn Registry.encode_special(r: Registry, mut e: Encoder, special: Special, doc: tape.Doc, node: u32) fails { Bad } {
+    let k = doc.kind(node)
+    match special {
+        .Any => r.encode_any(mut e, doc, node)?,
+        .Timestamp | .Duration => {
+            let time = special is .Timestamp
+            let want = if time { "an RFC 3339 timestamp" } else { "a duration like \"1.5s\"" }
+            if !(k is .Str) { fail expected(want, doc, node) }
+            let text = bytes_of(doc, node)
+            let .Some((seconds, nanos)) = if time { parse_timestamp(text) } else { parse_duration(text) } else { fail expected(want, doc, node) }
+            if seconds != 0 { push_key(mut e.out, 1, VARINT); push_varint(mut e.out, seconds.to_u64()) }
+            if nanos != 0 { push_key(mut e.out, 2, VARINT); push_varint(mut e.out, nanos.to_u64()) }
+        }
+        .Wrapper(of) => r.encode_value(mut e, Field { number: 1, name: "", json: "", kind: of }, doc, node, true)?,
+        .Mask => {
+            if !(k is .Str) { fail expected("a field mask string", doc, node) }
+            for path in std.text.from_utf8_lossy(bytes_of(doc, node)).split(",") {
+                if !path.is_empty() { push_field(mut e.out, 1, snake(path)?) }
+            }
+        }
+        .Struct => encode_struct(mut e.out, doc, node)?,
+        .List => encode_list(mut e.out, doc, node)?,
+        .Value => encode_any_value(mut e.out, doc, node)?,
+        .Empty | .No => if !(k is .Obj) || doc.nodes[node.to_u64()].next > node + 1 { fail expected("an empty object", doc, node) },
+    }
+}
+
+/// `fooBar` becomes `foo_bar`.
+priv fn snake(path: [u8]) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    for b in path {
+        if b == '_' { fail bad("invalid field mask") }
+        if b >= 'A' && b <= 'Z' { out.push('_'); out.push(b + 32) } else { out.push(b) }
+    }
+    out
+}
+
+fn Registry.encode_any(r: Registry, mut e: Encoder, doc: tape.Doc, node: u32) fails { Bad } {
+    if !(doc.kind(node) is .Obj) { fail expected("an object", doc, node) }
+    let ty = doc.get(node, "@type") ?? node
+    let .Some(url) = doc.text(ty) else { fail bad("expected '@type' field") }
+    let skip = if url.starts_with(GOOGLE_APIS) { GOOGLE_APIS.len() } else if url.starts_with(GOOGLE_PROD) { GOOGLE_PROD.len() } else { fail bad("unsupported type url '$url'") }
+    let name = url[skip..url.len()].clone()
+    let .Some(id) = r.message(name) else { fail bad("message '$name' not found") }
+    let inner = node
+    if !(r.messages[id.to_u64()].special is .No) {
+        let .Some(v) = doc.get(node, "value") else { fail bad("expected 'value' field") }
+        inner = v
+    }
+    push_field(mut e.out, 1, url)
+    let mark = e.out.len()
+    push_key(mut e.out, 2, BYTES)
+    let from = open(mut e.out)
+    r.encode_message(mut e, id, doc, inner)?
+    if e.out.len() == from { e.out.truncate(mark) } else { close(mut e.out, from) }
+}
+
+priv const GOOGLE_PROD: str = "type.googleprod.com/"
+
+priv fn encode_struct(mut out: std.bytes.Bytes, doc: tape.Doc, node: u32) fails { Bad } {
+    if !(doc.kind(node) is .Obj) { fail expected("an object", doc, node) }
+    let end = doc.nodes[node.to_u64()].next
+    let at = node + 1
+    while at < end {
+        push_key(mut out, 1, BYTES)
+        let from = open(mut out)
+        encode_text(mut out, 1, .String, doc, at, true)?
+        push_key(mut out, 2, BYTES)
+        let value = open(mut out)
+        encode_any_value(mut out, doc, at + 1)?
+        close(mut out, value)
+        close(mut out, from)
+        at = doc.nodes[(at + 1).to_u64()].next
+    }
+}
+
+priv fn encode_list(mut out: std.bytes.Bytes, doc: tape.Doc, node: u32) fails { Bad } {
+    if !(doc.kind(node) is .Arr) { fail expected("a list", doc, node) }
+    let end = doc.nodes[node.to_u64()].next
+    let at = node + 1
+    while at < end {
+        push_key(mut out, 1, BYTES)
+        let from = open(mut out)
+        encode_any_value(mut out, doc, at)?
+        close(mut out, from)
+        at = doc.nodes[at.to_u64()].next
+    }
+}
+
+/// A `google.protobuf.Value`. Its default values are written too, since they say which kind it is.
+priv fn encode_any_value(mut out: std.bytes.Bytes, doc: tape.Doc, node: u32) fails { Bad } {
+    match doc.kind(node) {
+        .Null => { push_key(mut out, 1, VARINT); out.push_byte(0) }
+        .Int | .Float => { push_key(mut out, 2, FIXED64); out.push_u64_le(std.f64.to_bits(float(doc, node)?)) }
+        .Str => encode_text(mut out, 3, .String, doc, node, false)?,
+        .True => { push_key(mut out, 4, VARINT); out.push_byte(1) }
+        .False => { push_key(mut out, 4, VARINT); out.push_byte(0) }
+        .Obj => { push_key(mut out, 5, BYTES); let from = open(mut out); encode_struct(mut out, doc, node)?; close(mut out, from) }
+        .Arr => { push_key(mut out, 6, BYTES); let from = open(mut out); encode_list(mut out, doc, node)?; close(mut out, from) }
+    }
+}

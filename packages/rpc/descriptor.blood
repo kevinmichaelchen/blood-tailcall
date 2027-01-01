@@ -1,0 +1,256 @@
+/// Reads serialized descriptors, which server reflection sends instead of sources.
+namespace rpc
+
+priv const EXPANDED: u64 = 2
+priv const DELIMITED: u64 = 2
+priv const IMPLICIT: u64 = 2
+priv const REQUIRED: u64 = 3
+
+/// Adds one serialized `FileDescriptorProto`. A file that is there already is left alone. Names are
+/// resolved as soon as nothing is `missing`. After a failure the registry is of no
+/// more use, and every conversion fails.
+pub fn Registry.add_descriptors(mut r: Registry, bytes: [u8]) fails { Bad } {
+    if bytes.len() > MAX_INPUT { fail bad("the descriptor is too big") }
+    let name = ""
+    let package = ""
+    let syntax = ""
+    let edition: u64 = 0
+    let options: Option<u64> = .None
+    let imports: Vec<str> = []
+    let at: u64 = 0
+    while next(bytes, mut at, 0)? is .Some(x) {
+        match x.number {
+            1 => name = text_of(bytes, x)?,
+            2 => package = text_of(bytes, x)?,
+            3 => imports.push(text_of(bytes, x)?),
+            8 => if x.wire == BYTES { options = .Some(x.value) },
+            12 => syntax = text_of(bytes, x)?,
+            14 => edition = x.value,
+            _ => (),
+        }
+    }
+    if r.files.contains(name) { return }
+    if package.len() > MAX_NAME { fail bad("$name: the package name is too long") }
+    let f = match syntax {
+        "" | "proto2" => Features { presence: true, packed: false },
+        "proto3" => Features { presence: false, packed: true },
+        "editions" => {
+            if edition != 1000 && edition != 1001 { fail bad("$name: edition $edition is not supported") }
+            Features { presence: true, packed: true }
+        }
+        _ => fail bad("$name: syntax '$syntax' is not supported"),
+    }
+    if options is .Some(o) { read_features(part(bytes, o), 50, mut f)? }
+    r.files.insert(name.clone(), true)
+    r.ready = false
+    for i in imports { if !r.builtin(i)? { r.wanted.push(i.clone()) } }
+
+    at = 0
+    while next(bytes, mut at, 0)? is .Some(x) {
+        if x.wire != BYTES { continue }
+        let data = part(bytes, x.value)
+        match x.number {
+            4 => r.read_message(data, package, f, name, 0)?,
+            5 => r.read_enum(data, package, name)?,
+            6 => r.read_service(data, package, name)?,
+            7 => r.read_field(data, NONE, package, f, name)?,
+            _ => (),
+        }
+    }
+    if r.missing().is_empty() { r.link()? }
+}
+
+priv fn text_of(data: [u8], x: Item) -> str fails { Bad } {
+    if x.wire != BYTES { fail bad("the descriptor is damaged") }
+    std.text.from_utf8_slice(part(data, x.value)) catch { _ => fail bad("the descriptor is damaged") }
+}
+
+/// Applies the `FeatureSet` that is field `number` of some options.
+priv fn read_features(options: [u8], number: u32, mut f: Features) fails { Bad } {
+    let at: u64 = 0
+    while next(options, mut at, 0)? is .Some(x) {
+        if x.number != number || x.wire != BYTES { continue }
+        let set = part(options, x.value)
+        let k: u64 = 0
+        while next(set, mut k, 0)? is .Some(y) {
+            match y.number {
+                1 => { f.presence = y.value != IMPLICIT; f.required = y.value == REQUIRED }
+                3 => f.packed = y.value != EXPANDED,
+                5 => f.delimited = y.value == DELIMITED,
+                _ => (),
+            }
+        }
+    }
+}
+
+fn Registry.read_message(mut r: Registry, data: [u8], scope: str, inherited: Features, file: str, depth: u64) fails { Bad } {
+    if depth >= MAX_NESTING { fail bad("$file: nested too deeply") }
+    let f = inherited
+    let name = ""
+    let entry = false
+    let oneofs: Vec<str> = []
+    let at: u64 = 0
+    while next(data, mut at, 0)? is .Some(x) {
+        if x.number == 1 { name = text_of(data, x)? }
+        if x.wire != BYTES { continue }
+        let inner = part(data, x.value)
+        if x.number == 7 {
+            read_features(inner, 12, mut f)?
+            let k: u64 = 0
+            while next(inner, mut k, 0)? is .Some(y) { if y.number == 7 { entry = y.value != 0 } }
+        }
+        if x.number == 8 {
+            let oneof = ""
+            let k: u64 = 0
+            while next(inner, mut k, 0)? is .Some(y) { if y.number == 1 { oneof = text_of(inner, y)? } }
+            oneofs.push(oneof)
+        }
+    }
+    let me = join(scope, name)
+    let id = r.add_message(me, file)?
+    r.messages[id.to_u64()].entry = entry
+    r.messages[id.to_u64()].oneofs = oneofs
+    at = 0
+    while next(data, mut at, 0)? is .Some(x) {
+        if x.wire != BYTES { continue }
+        let inner = part(data, x.value)
+        match x.number {
+            2 => r.read_field(inner, id, me, f, file)?,
+            3 => r.read_message(inner, me, f, file, depth + 1)?,
+            4 => r.read_enum(inner, me, file)?,
+            6 => r.read_field(inner, NONE, me, f, file)?,
+            _ => (),
+        }
+    }
+}
+
+/// A field of the message `id`, or an extension if that is `NONE`.
+fn Registry.read_field(mut r: Registry, data: [u8], id: u32, scope: str, inherited: Features, file: str) fails { Bad } {
+    let f = inherited
+    let field = Field { number: 0, name: "", json: "" }
+    let to = ""
+    let ty = ""
+    let label: u64 = 1
+    let kind: u64 = 0
+    let proto3_optional = false
+    let at: u64 = 0
+    while next(data, mut at, 0)? is .Some(x) {
+        match x.number {
+            1 => field.name = text_of(data, x)?,
+            2 => to = text_of(data, x)?,
+            3 => field.number = std.num.min(x.value, 0xffff_ffff).to_u32(),
+            4 => label = x.value,
+            5 => kind = x.value,
+            6 => ty = text_of(data, x)?,
+            8 => if x.wire == BYTES {
+                let options = part(data, x.value)
+                read_features(options, 21, mut f)?
+                let k: u64 = 0
+                while next(options, mut k, 0)? is .Some(y) { if y.number == 2 { f.packed = y.value != 0 } }
+            },
+            9 => field.oneof = std.num.min(x.value, 0xffff_ffff).to_u32(),
+            10 => field.json = text_of(data, x)?,
+            17 => proto3_optional = x.value != 0,
+            _ => (),
+        }
+    }
+    if field.json.is_empty() { field.json = json_name(field.name) }
+    let place = "$file: ${join(scope, field.name)}"
+    let named = kind == 0 || kind == 10 || kind == 11 || kind == 14
+    if named {
+        if ty.is_empty() { fail bad("$place has no type") }
+        field.group = kind == 10 || (kind == 11 && f.delimited)
+    } else {
+        let .Some(k) = kind_of(kind) else { fail bad("$place has an unknown type") }
+        field.kind = k
+        ty = ""
+    }
+    field.repeated = label == 3
+    field.required = !field.repeated && (label == 2 || f.required)
+    field.packed = field.repeated && f.packed && !(field.kind is .String | .Bytes)
+    if id == NONE {
+        if to.is_empty() { fail bad("$place extends nothing") }
+        field.oneof = NONE
+        extension_names(mut field, scope)
+        r.extends.push(Extend { to, field, ty, scope: scope.clone(), place })
+        return
+    }
+    if field.oneof != NONE && field.oneof.to_u64() >= r.messages[id.to_u64()].oneofs.len() { fail bad("$place is in an unknown oneof") }
+    // `optional` in proto3 is stored as a oneof with one member.
+    if proto3_optional { field.oneof = NONE }
+    field.presence = !field.repeated && (f.presence || proto3_optional || field.oneof != NONE)
+    r.add_field(id, field, ty, scope, place)
+}
+
+priv fn kind_of(n: u64) -> Option<Kind> {
+    match n {
+        1 => .Some(Kind.Double),
+        2 => .Some(Kind.Float),
+        3 => .Some(Kind.Int64),
+        4 => .Some(Kind.Uint64),
+        5 => .Some(Kind.Int32),
+        6 => .Some(Kind.Fixed64),
+        7 => .Some(Kind.Fixed32),
+        8 => .Some(Kind.Bool),
+        9 => .Some(Kind.String),
+        12 => .Some(Kind.Bytes),
+        13 => .Some(Kind.Uint32),
+        15 => .Some(Kind.Sfixed32),
+        16 => .Some(Kind.Sfixed64),
+        17 => .Some(Kind.Sint32),
+        18 => .Some(Kind.Sint64),
+        _ => .None,
+    }
+}
+
+fn Registry.read_enum(mut r: Registry, data: [u8], scope: str, file: str) fails { Bad } {
+    let name = ""
+    let values: Vec<EnumValue> = []
+    let at: u64 = 0
+    while next(data, mut at, 0)? is .Some(x) {
+        if x.number == 1 { name = text_of(data, x)? }
+        if x.number != 2 || x.wire != BYTES { continue }
+        let inner = part(data, x.value)
+        let v = EnumValue { name: "", number: 0 }
+        let k: u64 = 0
+        while next(inner, mut k, 0)? is .Some(y) {
+            if y.number == 1 { v.name = text_of(inner, y)? }
+            if y.number == 2 { v.number = y.value.to_i32() }
+        }
+        values.push(v)
+    }
+    r.add_enum(join(scope, name), values, file)?
+}
+
+fn Registry.read_service(mut r: Registry, data: [u8], scope: str, file: str) fails { Bad } {
+    let name = ""
+    let at: u64 = 0
+    while next(data, mut at, 0)? is .Some(x) { if x.number == 1 { name = text_of(data, x)? } }
+    let service = join(scope, name)
+    r.declare(service, .Service, file)?
+    at = 0
+    while next(data, mut at, 0)? is .Some(x) {
+        if x.number != 2 || x.wire != BYTES { continue }
+        let inner = part(data, x.value)
+        let method = ""
+        let input = ""
+        let output = ""
+        let client = false
+        let server = false
+        let k: u64 = 0
+        while next(inner, mut k, 0)? is .Some(y) {
+            match y.number {
+                1 => method = text_of(inner, y)?,
+                2 => input = text_of(inner, y)?,
+                3 => output = text_of(inner, y)?,
+                5 => client = y.value != 0,
+                6 => server = y.value != 0,
+                _ => (),
+            }
+        }
+        let full = "$service.$method"
+        let place = "$file: $full"
+        let call = Method { path: "/$service/$method", input: NONE, output: NONE, client_streaming: client, server_streaming: server }
+        r.calls.push(Call { full, method: call, input, output, scope: service.clone(), place })
+    }
+}

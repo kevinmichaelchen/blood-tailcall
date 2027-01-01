@@ -1,0 +1,465 @@
+/// The protobuf half of `@grpc`: reads .proto files and descriptors, and converts messages between
+/// JSON and the wire format the way Tailcall 1.6.14 does.
+namespace rpc
+
+pub struct File { pub name: str, pub text: str }
+
+pub struct Bad { pub msg: str }
+
+priv fn bad(msg: str) -> Bad { Bad { msg: msg.clone() } }
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Double, Float, Int32, Int64, Uint32, Uint64, Sint32, Sint64, Fixed32, Fixed64, Sfixed32, Sfixed64,
+    Bool, String, Bytes, Enum, Message,
+}
+
+pub struct Method {
+    /// `/pkg.Service/Name`
+    pub path: str,
+    pub input: u32,
+    pub output: u32,
+    pub client_streaming: bool,
+    pub server_streaming: bool,
+}
+
+/// What a caller needs to compare a message with a GraphQL type.
+pub struct FieldInfo {
+    pub name: str,
+    /// The name in JSON.
+    pub json: str,
+    pub number: u32,
+    /// `Message` for a map. `of` is then its entry, whose fields are `key` and `value`.
+    pub kind: Kind,
+    pub repeated: bool,
+    pub map: bool,
+    /// The field can be absent from the output. All others are always written.
+    pub optional: bool,
+    /// Only for proto2 and editions.
+    pub required: bool,
+    pub oneof: Option<str>,
+    /// The id of the message or enum.
+    pub of: Option<u32>,
+    pub type_name: Option<str>,
+}
+
+priv const NONE: u32 = 0xffff_ffff
+
+/// Types that have a JSON form of their own.
+@derive(Copy, Eq)
+enum Special { No, Any, Timestamp, Duration, Mask, Struct, Value, List, Empty, Wrapper { of: Kind } }
+
+struct Field {
+    number: u32,
+    name: str,
+    json: str,
+    kind: Kind = .Message,
+    of: u32 = NONE,
+    repeated: bool = false,
+    map: bool = false,
+    packed: bool = false,
+    presence: bool = false,
+    required: bool = false,
+    group: bool = false,
+    oneof: u32 = NONE,
+    /// Comes from an `extend`, and is never written unless it is set.
+    extension: bool = false,
+    /// The JSON name with its quotes and colon.
+    key: Vec<u8> = [],
+}
+
+struct Message {
+    name: str,
+    /// Sorted by number once the message is sealed.
+    fields: Vec<Field> = [],
+    oneofs: Vec<str> = [],
+    /// The entry of a map field.
+    entry: bool = false,
+    special: Special = .No,
+    sealed: bool = false,
+    /// From field number to index, unless the numbers are too far apart.
+    by_number: Vec<u32> = [],
+    /// From both names to index.
+    by_name: Map<str, u32>,
+}
+
+struct EnumValue { name: str, number: i32 }
+
+struct Enum {
+    name: str,
+    values: Vec<EnumValue> = [],
+    /// Indexes of `values` in the order of their numbers.
+    sorted: Vec<u32> = [],
+    by_name: Map<str, i32>,
+}
+
+@derive(Copy, Eq)
+enum Def { Message { id: u32 }, Enum { id: u32 }, Service }
+
+/// Names that are looked up once every file is there.
+struct Wait { message: u32, field: u64, ty: str, scope: str, place: str }
+struct Extend { to: str, field: Field, ty: str, scope: str, place: str }
+struct Call { full: str, method: Method, input: str, output: str, scope: str, place: str }
+
+pub struct Registry {
+    priv messages: Vec<Message> = [],
+    priv enums: Vec<Enum> = [],
+    priv defs: Map<str, Def>,
+    priv methods: Vec<Method> = [],
+    priv method_at: Map<str, u32>,
+    priv files: Map<str, bool>,
+    priv wanted: Vec<str> = [],
+    priv waits: Vec<Wait> = [],
+    priv extends: Vec<Extend> = [],
+    priv calls: Vec<Call> = [],
+    /// Every name is resolved. Messages cannot be used before.
+    priv ready: bool = false,
+}
+
+/// A longer name is a mistake or an attack, since looking names up takes time for each dot.
+priv const MAX_NAME: u64 = 1024
+
+/// Reads .proto files with everything they import. No files give an empty registry for descriptors.
+pub fn load(files: Vec<File>) -> Registry fails { Bad } {
+    let r = Registry { defs: Map.new(), method_at: Map.new(), files: Map.new() }
+    let names: Vec<str> = []
+    for f in files { names.push(tidy(f.name)) }
+    for i in 0..files.len() {
+        if r.files.contains(names[i]) { continue }
+        // One file can be reached by two paths, and its types must not count twice.
+        let again = false
+        for k in 0..i { if files[k].text == files[i].text { again = true } }
+        r.files.insert(names[i].clone(), true)
+        if again { continue }
+        for want in r.parse_file(files[i].name, files[i].text)? {
+            if names.find_index({ n => same_file(n, want.path) }) is .None && !r.builtin(want.path)? {
+                fail bad("${want.place}: cannot find the import '${want.path}'")
+            }
+        }
+    }
+    r.link()?
+    r
+}
+
+/// Without the leading `./` and `../`.
+priv fn tidy(path: str) -> str {
+    let at: u64 = 0
+    while path[at..path.len()].starts_with("./") || path[at..path.len()].starts_with("../") {
+        at += if path.byte(at + 1) == '/' { 2 } else { 3 }
+    }
+    path[at..path.len()].clone()
+}
+
+/// The caller may know a file by a longer path than the import, or by a shorter one.
+priv fn same_file(have: str, want: str) -> bool {
+    let w = tidy(want)
+    have == w || have.ends_with("/$w") || w.ends_with("/$have")
+}
+
+/// Adds one of Google's own files, with its imports. Returns false if there is none of that name.
+fn Registry.builtin(mut r: Registry, path: str) -> bool fails { Bad } {
+    if r.files.contains(path) { return true }
+    let .Some(text) = google_file(path) else { return false }
+    r.files.insert(path.clone(), true)
+    for want in r.parse_file(path, text)? { let _ = r.builtin(want.path)? }
+    true
+}
+
+/// Files that descriptors import and that are not there yet. Names are resolved when this is empty,
+/// so methods cannot be found before.
+pub fn Registry.missing(r: Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in r.wanted { if !r.files.contains(w) && !out.contains(w) { out.push(w.clone()) } }
+    out
+}
+
+fn Registry.declare(mut r: Registry, name: str, def: Def, place: str) fails { Bad } {
+    if name.len() > MAX_NAME { fail bad("$place: a name is too long") }
+    if r.defs.contains(name) { fail bad("$place: '$name' is defined twice") }
+    r.defs.insert(name.clone(), def)
+}
+
+fn Registry.add_message(mut r: Registry, name: str, place: str) -> u32 fails { Bad } {
+    let id = r.messages.len().to_u32()
+    r.declare(name, .Message { id }, place)?
+    r.messages.push(Message { name: name.clone(), special: special_of(name), by_name: Map.new() })
+    id
+}
+
+fn Registry.add_enum(mut r: Registry, name: str, move values: Vec<EnumValue>, place: str) fails { Bad } {
+    if values.is_empty() { fail bad("$place: enum '$name' has no values") }
+    let e = Enum { name: name.clone(), by_name: Map.new() }
+    for i in 0..values.len() {
+        if e.by_name.contains(values[i].name) { fail bad("$place: '${values[i].name}' is defined twice in '$name'") }
+        e.by_name.insert(values[i].name.clone(), values[i].number)
+        e.sorted.push(i.to_u32())
+    }
+    // The sort is stable, so the first of several names for a number stays first.
+    e.sorted.sort_by_key({ i => values[i.to_u64()].number })
+    e.values = move values
+    r.declare(name, .Enum { id: r.enums.len().to_u32() }, place)?
+    r.enums.push(e)
+}
+
+/// `ty` is empty for a scalar.
+fn Registry.add_field(mut r: Registry, message: u32, move field: Field, ty: str, scope: str, place: str) {
+    let m = message.to_u64()
+    if !ty.is_empty() {
+        r.waits.push(Wait { message, field: r.messages[m].fields.len(), ty: ty.clone(), scope: scope.clone(), place: place.clone() })
+    }
+    r.messages[m].fields.push(field)
+    r.messages[m].sealed = false
+}
+
+/// The innermost definition wins. A leading dot means that the name is complete.
+fn Registry.resolve(r: Registry, name: str, scope: str) -> Option<Def> {
+    if name.starts_with(".") { return r.defs.lookup(name[1..name.len()]) }
+    let end = scope.len()
+    while end > 0 {
+        let found = r.defs.lookup("${scope[0..end]}.$name")
+        if found is .Some(_) { return found }
+        end -= 1
+        while end > 0 && scope.byte(end) != '.' { end -= 1 }
+    }
+    r.defs.lookup(name)
+}
+
+fn Registry.resolve_message(r: Registry, name: str, scope: str, place: str) -> u32 fails { Bad } {
+    match r.resolve(name, scope) {
+        .Some(.Message(id)) => id,
+        .Some(_) => fail bad("$place: '$name' is not a message"),
+        .None => fail bad("$place: '$name' is not defined"),
+    }
+}
+
+/// Resolves every name that was left open and prepares the new messages for use.
+fn Registry.link(mut r: Registry) fails { Bad } {
+    for e in std.mem.replace(mut r.extends, []) {
+        let to = r.resolve_message(e.to, e.scope, e.place)?
+        r.add_field(to, e.field.clone(), e.ty, e.scope, e.place)
+    }
+    for w in std.mem.replace(mut r.waits, []) {
+        let m = w.message.to_u64()
+        match r.resolve(w.ty, w.scope) {
+            .Some(.Message(id)) => {
+                r.messages[m].fields[w.field].kind = .Message
+                r.messages[m].fields[w.field].of = id
+                r.messages[m].fields[w.field].packed = false
+                if !r.messages[m].fields[w.field].repeated { r.messages[m].fields[w.field].presence = true }
+            }
+            .Some(.Enum(id)) => {
+                r.messages[m].fields[w.field].group = false
+                r.messages[m].fields[w.field].kind = .Enum
+                r.messages[m].fields[w.field].of = id
+            }
+            .Some(.Service) => fail bad("${w.place}: '${w.ty}' is not a type"),
+            .None => fail bad("${w.place}: '${w.ty}' is not defined"),
+        }
+    }
+    let fresh: Vec<u64> = []
+    for i in 0..r.messages.len() { if !r.messages[i].sealed { r.seal(i)?; fresh.push(i) } }
+    for i in fresh {
+        for k in 0..r.messages[i].fields.len() {
+            let f = r.messages[i].fields[k]
+            let map = f.repeated && f.kind is .Message && r.messages[f.of.to_u64()].entry
+            // Maps and their values have a length, even where messages are delimited.
+            if map || r.messages[i].entry { r.messages[i].fields[k].group = false }
+            if map { r.messages[i].fields[k].map = true; r.messages[i].fields[k].repeated = false }
+        }
+    }
+    for c in std.mem.replace(mut r.calls, []) {
+        let input = r.resolve_message(c.input, c.scope, c.place)?
+        let output = r.resolve_message(c.output, c.scope, c.place)?
+        if r.method_at.contains(c.full) { fail bad("${c.place}: '${c.full}' is defined twice") }
+        r.method_at.insert(c.full.clone(), r.methods.len().to_u32())
+        r.methods.push(Method { path: c.method.path.clone(), input, output, client_streaming: c.method.client_streaming, server_streaming: c.method.server_streaming })
+    }
+    r.ready = true
+}
+
+/// Fails for an id of another registry, and while names are open.
+fn Registry.usable(r: Registry, message: u32) fails { Bad } {
+    if !r.ready { fail bad("the descriptors are not complete") }
+    if message.to_u64() >= r.messages.len() { fail bad("unknown message") }
+}
+
+/// Sorts the fields, checks them, and builds the lookups.
+fn Registry.seal(mut r: Registry, i: u64) fails { Bad } {
+    let name = r.messages[i].name.clone()
+    r.messages[i].fields.sort_by_key({ f => f.number })
+    let n = r.messages[i].fields.len()
+    let by_name: Map<str, u32> = Map.new()
+    for k in 0..n {
+        let f = r.messages[i].fields[k]
+        if f.number == 0 || f.number > MAX_NUMBER { fail bad("field '$name.${f.name}' has the invalid number ${f.number}") }
+        if k > 0 && r.messages[i].fields[k - 1].number == f.number { fail bad("'$name' uses the field number ${f.number} twice") }
+        if by_name.contains(f.name) { fail bad("'$name.${f.name}' is defined twice") }
+        by_name.insert(f.name.clone(), k.to_u32())
+    }
+    // A JSON name goes before the plain name of another field.
+    let json: Map<str, u32> = Map.new()
+    for k in 0..n {
+        let f = r.messages[i].fields[k]
+        if json.contains(f.json) { fail bad("two fields of '$name' have the JSON name '${f.json}'") }
+        json.insert(f.json.clone(), k.to_u32())
+        by_name.insert(f.json.clone(), k.to_u32())
+    }
+    for k in 0..n {
+        let key = std.bytes.Bytes.new()
+        tape.push_string(mut key, r.messages[i].fields[k].json)
+        key.push_byte(':')
+        r.messages[i].fields[k].key = key.into_vec()
+    }
+    if r.messages[i].entry {
+        let ok = n == 2 && r.messages[i].fields[0].number == 1 && r.messages[i].fields[1].number == 2
+            && !r.messages[i].fields[0].repeated && !r.messages[i].fields[1].repeated && is_key(r.messages[i].fields[0].kind)
+        if !ok { fail bad("'$name' is not a valid map entry") }
+    }
+    let table: Vec<u32> = []
+    if n > 0 {
+        let top = r.messages[i].fields[n - 1].number.to_u64()
+        if top <= n * 4 + 64 {
+            table = Vec.filled(top + 1, NONE)
+            for k in 0..n { table[r.messages[i].fields[k].number.to_u64()] = k.to_u32() }
+        }
+    }
+    r.messages[i].by_number = move table
+    r.messages[i].by_name = move by_name
+    r.messages[i].sealed = true
+}
+
+priv const MAX_NUMBER: u32 = 536_870_911
+
+priv fn is_key(k: Kind) -> bool { !(k is .Double | .Float | .Bytes | .Enum | .Message) }
+
+/// The index of a field, or `NONE`.
+@inline
+fn Message.find(m: Message, number: u32) -> u32 {
+    let n = number.to_u64()
+    if !m.by_number.is_empty() { return if n < m.by_number.len() { m.by_number[n] } else { NONE } }
+    let lo: u64 = 0
+    let hi = m.fields.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let have = m.fields[mid].number
+        if have == number { return mid.to_u32() }
+        if have < number { lo = mid + 1 } else { hi = mid }
+    }
+    NONE
+}
+
+/// The index of the first value with this number.
+fn Enum.find(e: Enum, number: i32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = e.sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if e.values[e.sorted[mid].to_u64()].number < number { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= e.sorted.len() { return .None }
+    let at = e.sorted[lo].to_u64()
+    if e.values[at].number == number { .Some(at) } else { .None }
+}
+
+priv fn special_of(name: str) -> Special {
+    if !name.starts_with("google.protobuf.") { return .No }
+    match name[16..name.len()].clone() {
+        "Any" => .Any,
+        "Timestamp" => .Timestamp,
+        "Duration" => .Duration,
+        "FieldMask" => .Mask,
+        "Struct" => .Struct,
+        "Value" => .Value,
+        "ListValue" => .List,
+        "Empty" => .Empty,
+        "DoubleValue" => .Wrapper { of: .Double },
+        "FloatValue" => .Wrapper { of: .Float },
+        "Int32Value" => .Wrapper { of: .Int32 },
+        "Int64Value" => .Wrapper { of: .Int64 },
+        "UInt32Value" => .Wrapper { of: .Uint32 },
+        "UInt64Value" => .Wrapper { of: .Uint64 },
+        "BoolValue" => .Wrapper { of: .Bool },
+        "StringValue" => .Wrapper { of: .String },
+        "BytesValue" => .Wrapper { of: .Bytes },
+        _ => .No,
+    }
+}
+
+/// Finds `pkg.Service.Name` or `pkg.Service/Name`.
+pub fn Registry.method(r: Registry, full: str) -> Option<Method> {
+    let .Some(i) = r.method_at.lookup(full.replace("/", ".")) else { return .None }
+    .Some(r.methods[i.to_u64()].clone())
+}
+
+/// The full names of all methods, with dots.
+pub fn Registry.method_names(r: Registry) -> Vec<str> { r.method_at.keys() }
+
+pub fn Registry.has_service(r: Registry, full: str) -> bool { r.defs.lookup(full) is .Some(.Service) }
+
+pub fn Registry.message(r: Registry, full: str) -> Option<u32> {
+    if r.defs.lookup(full) is .Some(.Message(id)) { .Some(id) } else { .None }
+}
+
+pub fn Registry.message_name(r: Registry, message: u32) -> str {
+    if message.to_u64() < r.messages.len() { r.messages[message.to_u64()].name.clone() } else { "" }
+}
+
+/// In the order of their numbers, which is also the order of the output. Without extensions.
+pub fn Registry.fields(r: Registry, message: u32) -> Vec<FieldInfo> {
+    let out: Vec<FieldInfo> = []
+    if message.to_u64() >= r.messages.len() { return out }
+    let m = r.messages[message.to_u64()]
+    for f in m.fields {
+        if f.extension { continue }
+        let named = f.of != NONE
+        let type_name = if f.kind is .Enum { r.enums[f.of.to_u64()].name.clone() } else if named { r.messages[f.of.to_u64()].name.clone() } else { "" }
+        out.push(FieldInfo {
+            name: f.name.clone(), json: f.json.clone(), number: f.number, kind: f.kind, repeated: f.repeated, map: f.map
+            optional: f.presence && !f.required, required: f.required
+            oneof: if f.oneof == NONE { .None } else { .Some(m.oneofs[f.oneof.to_u64()].clone()) }
+            of: if named { .Some(f.of) } else { .None }
+            type_name: if named { .Some(type_name) } else { .None }
+        })
+    }
+    out
+}
+
+/// The names of an enum's values, in the order of the file.
+pub fn Registry.enum_values(r: Registry, id: u32) -> Vec<str> {
+    if id.to_u64() >= r.enums.len() { return [] }
+    [v.name.clone() for v in r.enums[id.to_u64()].values]
+}
+
+/// `post_image` becomes `postImage`.
+priv fn json_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let up = false
+    let s: [u8] = name
+    for b in s {
+        if b == '_' { up = true; continue }
+        out.push_byte(if up && b >= 'a' && b <= 'z' { b - 32 } else { b })
+        up = false
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn scalar_of(word: str) -> Option<Kind> {
+    match word {
+        "double" => .Some(Kind.Double),
+        "float" => .Some(Kind.Float),
+        "int32" => .Some(Kind.Int32),
+        "int64" => .Some(Kind.Int64),
+        "uint32" => .Some(Kind.Uint32),
+        "uint64" => .Some(Kind.Uint64),
+        "sint32" => .Some(Kind.Sint32),
+        "sint64" => .Some(Kind.Sint64),
+        "fixed32" => .Some(Kind.Fixed32),
+        "fixed64" => .Some(Kind.Fixed64),
+        "sfixed32" => .Some(Kind.Sfixed32),
+        "sfixed64" => .Some(Kind.Sfixed64),
+        "bool" => .Some(Kind.Bool),
+        "string" => .Some(Kind.String),
+        "bytes" => .Some(Kind.Bytes),
+        _ => .None,
+    }
+}

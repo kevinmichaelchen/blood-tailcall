@@ -1,0 +1,169 @@
+/// The text of timestamps and durations.
+namespace rpc
+
+priv const SECOND: i64 = 1_000_000_000
+/// The years 1 to 9999.
+priv const FIRST_SECOND: i64 = -62_135_596_800
+priv const LAST_SECOND: i64 = 253_402_300_799
+priv const LONGEST: i64 = 315_576_000_000
+
+priv fn push_padded(mut out: std.bytes.Bytes, v: i64, width: u64) {
+    let size: u64 = 1
+    let rest = v / 10
+    while rest > 0 { size += 1; rest = rest / 10 }
+    while size < width { out.push_byte('0'); size += 1 }
+    out.push_i64(v)
+}
+
+/// Nothing, or 3, 6 or 9 digits.
+priv fn push_nanos(mut out: std.bytes.Bytes, nanos: i64) {
+    if nanos == 0 { return }
+    out.push_byte('.')
+    if nanos % 1_000_000 == 0 { push_padded(mut out, nanos / 1_000_000, 3) }
+    else if nanos % 1000 == 0 { push_padded(mut out, nanos / 1000, 6) }
+    else { push_padded(mut out, nanos, 9) }
+}
+
+/// Days since 1970, by Howard Hinnant's algorithm. The year starts in March.
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year } + 400
+    let era = y / 400
+    let of_era = y % 400
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468 - 146_097
+}
+
+priv fn push_timestamp(mut out: std.bytes.Bytes, seconds: i64, nanos: i32) fails { Bad } {
+    if seconds < FIRST_SECOND || seconds > LAST_SECOND { fail bad("timestamp out of range") }
+    let n = nanos.to_i64()
+    let t = seconds + n / SECOND
+    n = n % SECOND
+    if n < 0 { n += SECOND; t -= 1 }
+    // Everything is positive from the year -400 on.
+    let days = (t + 86_400 * 719_468) / 86_400 + 146_097
+    let of_day = (t + 86_400 * (719_468 + 146_097)) % 86_400
+    let era = days / 146_097
+    let of_era = days % 146_097
+    let y = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365
+    let of_year = of_era - (365 * y + y / 4 - y / 100)
+    let m = (5 * of_year + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let year = y + era * 400 - 400 + (if month <= 2 { 1 } else { 0 })
+    out.push_byte('"')
+    if year > 9999 { out.push_byte('+') }
+    push_padded(mut out, year, 4)
+    out.push_byte('-')
+    push_padded(mut out, month, 2)
+    out.push_byte('-')
+    push_padded(mut out, of_year - (153 * m + 2) / 5 + 1, 2)
+    out.push_byte('T')
+    push_padded(mut out, of_day / 3600, 2)
+    out.push_byte(':')
+    push_padded(mut out, of_day / 60 % 60, 2)
+    out.push_byte(':')
+    push_padded(mut out, of_day % 60, 2)
+    push_nanos(mut out, n)
+    out.push_str("Z\"")
+}
+
+priv fn push_duration(mut out: std.bytes.Bytes, seconds: i64, nanos: i32) fails { Bad } {
+    let n = nanos.to_i64()
+    if seconds > LONGEST || seconds < -LONGEST || n >= SECOND || n <= -SECOND { fail bad("duration out of range") }
+    // Both parts get the same sign.
+    let s = seconds
+    if s < 0 && n > 0 { s += 1; n -= SECOND } else if s > 0 && n < 0 { s -= 1; n += SECOND }
+    out.push_byte('"')
+    if seconds < 0 || nanos < 0 { out.push_byte('-') }
+    out.push_i64(if s < 0 { -s } else { s })
+    push_nanos(mut out, if n < 0 { -n } else { n })
+    out.push_str("s\"")
+}
+
+/// Reads exactly `count` digits.
+priv fn digits(s: [u8], mut at: u64, count: u64) -> Option<i64> {
+    if s.len() - at < count { return .None }
+    let v: i64 = 0
+    for i in at..at + count {
+        if !tape.is_digit(s[i]) { return .None }
+        v = v * 10 + (s[i] - '0').to_i64()
+    }
+    at += count
+    .Some(v)
+}
+
+priv fn sign(s: [u8], mut at: u64, want: u8) -> bool {
+    if at >= s.len() || s[at] != want { return false }
+    at += 1
+    true
+}
+
+/// The digits after a dot, if there is one. Everything after the ninth is cut off.
+priv fn fraction(s: [u8], mut at: u64) -> Option<i64> {
+    if !sign(s, mut at, '.') { return .Some(0) }
+    let from = at
+    let v: i64 = 0
+    while at < s.len() && tape.is_digit(s[at]) {
+        if at - from < 9 { v = v * 10 + (s[at] - '0').to_i64() }
+        at += 1
+    }
+    if at == from { return .None }
+    let missing = 9 - std.num.min(at - from, 9)
+    for _ in 0..missing { v = v * 10 }
+    .Some(v)
+}
+
+/// RFC 3339 with a capital T and Z. Returns seconds and nanoseconds.
+priv fn parse_timestamp(s: [u8]) -> Option<(i64, i64)> {
+    let at: u64 = 0
+    let year = digits(s, mut at, 4)?
+    if !sign(s, mut at, '-') { return .None }
+    let month = digits(s, mut at, 2)?
+    if !sign(s, mut at, '-') { return .None }
+    let day = digits(s, mut at, 2)?
+    if !sign(s, mut at, 'T') { return .None }
+    let hour = digits(s, mut at, 2)?
+    if !sign(s, mut at, ':') { return .None }
+    let minute = digits(s, mut at, 2)?
+    if !sign(s, mut at, ':') { return .None }
+    let second = digits(s, mut at, 2)?
+    let nanos = fraction(s, mut at)?
+    let offset: i64 = 0
+    if !sign(s, mut at, 'Z') {
+        let minus = sign(s, mut at, '-')
+        if !minus && !sign(s, mut at, '+') { return .None }
+        let h = digits(s, mut at, 2)?
+        if !sign(s, mut at, ':') { return .None }
+        let m = digits(s, mut at, 2)?
+        if h > 23 || m > 59 { return .None }
+        offset = (h * 60 + m) * 60
+        if minus { offset = -offset }
+    }
+    if at != s.len() || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return .None }
+    // A leap second counts as the second before it.
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let t = days_of(year, month, day) * 86_400 + hour * 3600 + minute * 60 + std.num.min(second, 59) - offset
+    if t < FIRST_SECOND || t > LAST_SECOND { return .None }
+    .Some((t, nanos))
+}
+
+priv fn month_days(year: i64, month: i64) -> i64 {
+    if month == 2 { return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// `-1.5s`
+priv fn parse_duration(s: [u8]) -> Option<(i64, i64)> {
+    let at: u64 = 0
+    let minus = sign(s, mut at, '-')
+    let from = at
+    let seconds: i64 = 0
+    while at < s.len() && tape.is_digit(s[at]) {
+        seconds = seconds * 10 + (s[at] - '0').to_i64()
+        if seconds > LONGEST { return .None }
+        at += 1
+    }
+    if at == from { return .None }
+    let nanos = fraction(s, mut at)?
+    if !sign(s, mut at, 's') || at != s.len() { return .None }
+    .Some(if minus { (-seconds, -nanos) } else { (seconds, nanos) })
+}

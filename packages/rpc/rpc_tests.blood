@@ -1,0 +1,462 @@
+namespace rpc
+
+priv const NEWS_DTO: str = r#"syntax = "proto3";
+package news;
+import "google/protobuf/empty.proto";
+enum Status { PUBLISHED = 0; DRAFT = 1; DELETED = 2; }
+message News { int32 id = 1; string title = 2; string body = 3; string postImage = 4; Status status = 5; }
+message NewsId { int32 id = 1; }
+message MultipleNewsId { repeated NewsId ids = 1; }
+message NewsList { repeated News news = 1; }"#
+
+priv const NEWS: str = r#"syntax = "proto3";
+package news;
+import "news_dto.proto";
+import "google/protobuf/empty.proto";
+service NewsService {
+  rpc GetAllNews(google.protobuf.Empty) returns (NewsList) {}
+  rpc GetNews(NewsId) returns (News) {}
+}"#
+
+priv const SCALARS: str = r#"syntax = "proto3";
+package scalars;
+message Item {
+  bool boolean = 1; bytes bytesType = 2; double doubleNum = 3; fixed32 fixedint32 = 4; fixed64 fixedint64 = 5; float floatNum = 6;
+  int32 integer32 = 7; int64 integer64 = 8; sfixed32 sfixedint32 = 9; sfixed64 sfixedint64 = 10; sint32 sinteger32 = 11;
+  sint64 sinteger64 = 12; string str = 13; uint32 uinteger32 = 14; uint64 uinteger64 = 15;
+}
+message Result { repeated Item result = 1; }
+service Example { rpc Get(Item) returns (Result) {} }"#
+
+priv fn one(text: str) -> Registry fails { Bad } { load([File { name: "a.proto", text: text.clone() }])? }
+
+priv fn why(text: str) -> str { try { let _ = one(text)?; "ok" } catch { Bad { msg } => msg } }
+
+priv fn id(r: Registry, name: str) -> u32 { r.message(name) ?? NONE }
+
+priv fn to_json(r: Registry, message: str, bytes: [u8]) -> str {
+    try { std.text.from_utf8_lossy(r.decode(id(r, message), bytes)?) } catch { Bad { msg } => "! $msg" }
+}
+
+/// The bytes as hex.
+priv fn to_wire(r: Registry, message: str, json: str) -> str {
+    let doc = tape.Doc.parse_str(json) catch { tape.Bad { .. } => return "! bad test" }
+    try { std.enc.hex_str(r.encode(id(r, message), doc, 0)?) } catch { Bad { msg } => "! $msg" }
+}
+
+test "news: files import each other and Google's" {
+    let r = load([File { name: "protos/news.proto", text: NEWS.clone() }, File { name: "protos/news_dto.proto", text: NEWS_DTO.clone() }])?
+    let .Some(m) = r.method("news.NewsService.GetNews") else { assert false; return }
+    assert m.path == "/news.NewsService/GetNews"
+    assert r.message_name(m.input) == "news.NewsId"
+    assert r.message_name(m.output) == "news.News"
+    assert r.method("news.NewsService/GetNews") is .Some(_)
+    assert r.method("news.NewsService.Nope") is .None
+    assert r.method("") is .None
+    assert r.has_service("news.NewsService") && !r.has_service("news.News")
+    assert to_wire(r, "news.NewsId", r#"{"id": 1}"#) == "0801"
+    // The bytes are from Tailcall's own tests.
+    let reply = unframe_one(b"\x00\x00\x00\x00\x23\x08\x01\x12\x06Note 1\x1a\tContent 1\"\x0cPost image 1")?
+    assert to_json(r, "news.News", reply) == r#"{"id":1,"title":"Note 1","body":"Content 1","postImage":"Post image 1","status":"PUBLISHED"}"#
+    assert to_json(r, "google.protobuf.Empty", []) == "{}"
+    assert imports(NEWS)? == ["news_dto.proto"]
+}
+
+test "scalars: 64 bits are strings, and every default is written" {
+    let r = one(SCALARS)?
+    assert to_wire(r, "scalars.Item", r#"{ "boolean": true, "doubleNum": 3.25, "fixedint64": 1248645648 }"#) == "0801190000000000000a402910d26c4a00000000"
+    let item = "\"bytesType\":\"\",\"doubleNum\":3.25,\"fixedint32\":0,\"fixedint64\":\"1248645648\",\"floatNum\":0.0,\"integer32\":0,\"integer64\":\"0\",\"sfixedint32\":0,\"sfixedint64\":\"0\",\"sinteger32\":0,\"sinteger64\":\"0\",\"str\":\"\",\"uinteger32\":0,\"uinteger64\":\"0\""
+    assert to_json(r, "scalars.Result", unhex("0a140801190000000000000a402910d26c4a00000000")) == "{\"result\":[{\"boolean\":true,$item}]}"
+    assert to_wire(r, "scalars.Item", r#"{ "integer32": "125", "sinteger64": "-18564864651", "uinteger64": "464646694646" }"#) == "387d6095eaeaa88a0178f6cde7f8c20d"
+    assert to_json(r, "scalars.Result", []) == "{\"result\":[]}"
+}
+
+test "what numbers may look like" {
+    let r = one(SCALARS)?
+    let good: [(str, str); 16] = [
+        ("{\"integer32\":5.0}", "3805"), ("{\"integer32\":1e2}", "3864"), ("{\"integer32\":\"+5\"}", "3805"), ("{\"integer32\":-0}", "")
+        ("{\"uinteger32\":4294967295}", "70ffffffff0f"), ("{\"uinteger64\":18446744073709551615}", "78ffffffffffffffffff01")
+        ("{\"integer64\":\"-9223372036854775808\"}", "4080808080808080808001"), ("{\"sinteger32\":-1}", "5801")
+        ("{\"sfixedint32\":-2}", "4dfeffffff"), ("{\"floatNum\":\"1.5\"}", "350000c03f"), ("{\"floatNum\":\"NaN\"}", "350000c07f")
+        ("{\"doubleNum\":\"-Infinity\"}", "19000000000000f0ff"), ("{\"doubleNum\":-0.0}", ""), ("{\"bytesType\":\"_-8\"}", "1202ffef")
+        ("{\"bytesType\":\"/+8=\"}", "1202ffef"), ("{\"str\":\"\\u0041\",\"none\":[{}]}", "6a0141")
+    ]
+    for (json, want) in good { assert to_wire(r, "scalars.Item", json) == want }
+    for json in ["{\"integer32\":32147483647}", "{\"sinteger32\":\"32147483647\"}", "{\"integer64\":\"4894654899848486451568418645165486465\"}", "{\"floatNum\":1e39}"
+        "{\"integer32\":1.5}", "{\"integer32\":\"1.0\"}", "{\"integer32\":\"\"}", "{\"integer32\":\" 1\"}", "{\"integer32\":true}", "{\"uinteger32\":-1}", "{\"uinteger64\":\"-0\"}"
+        "{\"doubleNum\":1e999}", "{\"boolean\":\"true\"}", "{\"boolean\":1}", "{\"str\":1}", "{\"bytesType\":\"a=b\"}", "{\"bytesType\":\"???\"}", "{\"str\":[]}", "[]", "1"] {
+        let got = to_wire(r, "scalars.Item", json)
+        assert got.starts_with("! Failed to parse input according to type scalars.Item: ")
+    }
+    assert to_wire(r, "scalars.Item", "{\"integer32\":\"x\"}") == "! Failed to parse input according to type scalars.Item: 'integer32': not an integer: 'x'"
+}
+
+test "an order from protoc, from sources and from a descriptor" {
+    let sources = one(SHOP)?
+    let described = load([])?
+    described.add_descriptors(unhex(std.text.join(SHOP_FILE.to_vec(), "")))?
+    let bytes = unhex(std.text.join(ORDER.to_vec(), ""))
+    let want = r#"{"items":[{"id":1,"itemName":"a","size":"LARGE"},{"id":0,"itemName":"","size":"SIZE_UNKNOWN"},{"id":0,"itemName":"","size":"BELOW"}],"deltas":[-1,300],"marks":["7","18446744073709551615"],"byName":{"k":{"id":-2,"itemName":"","size":"SIZE_UNKNOWN"}},"byId":{"-3":"three","12":""},"voucher":{"id":9,"itemName":"","size":"SIZE_UNKNOWN"},"floor":0,"stamp":"/wBoaQ==","extra":{"@type":"type.googleapis.com/shop.v1.Item","id":5,"itemName":"","size":"SIZE_UNKNOWN"},"made":"2024-02-29T23:59:59.123Z","took":"-1.500s","tags":{"a":[1.5,null,true]},"total":"-9007199254740993","mask":"itemName.id,x","nothing":{},"free":"s","parent":{"items":[],"deltas":[],"marks":[],"byName":{},"byId":{},"card":"c","stamp":"","ratio":0.0},"ratio":0.25}"#
+    for r in [sources, described] {
+        assert to_json(r, "shop.v1.Order", bytes) == want
+        // Encoding the JSON again gives the bytes of protoc, which also writes the empty value of a map.
+        assert to_wire(r, "shop.v1.Order", want) == std.enc.hex_str(bytes).replace("2a04080c1200", "2a02080c")
+        let .Some(watch) = r.method("shop.v1.Shop/Watch") else { assert false; return }
+        assert watch.client_streaming && watch.server_streaming
+    }
+}
+
+test "proto2: groups, extensions and packing as protoc does it" {
+    let r = one(LEGACY)?
+    let json = r#"{"id":-5,"name":"a","loose":[1,300],"tight":[1,300],"box":{"width":4,"item":[{"label":"x"},{"label":"y"}]},"gr":{"z":9},"mode":"OFF","m":{"k":-1},"[legacy.ext_num]":7,"[legacy.Old.nested_ext]":"n","[legacy.ext_list]":["e"]}"#
+    assert to_json(r, "legacy.Old", unhex(OLD)) == json
+    assert to_wire(r, "legacy.Old", json) == OLD
+    assert to_json(r, "legacy.Old", []) == "{\"loose\":[],\"tight\":[],\"m\":{}}"
+    let fields = r.fields(id(r, "legacy.Old"))
+    assert fields[0].required && !fields[0].optional
+}
+
+test "editions: features change presence and encoding" {
+    let r = one(r#"edition = "2023"; package e; option features.field_presence = IMPLICIT;
+        message M { int32 a = 1; int32 b = 2 [features.field_presence = EXPLICIT]; repeated int32 c = 3;
+          repeated int32 d = 4 [features.repeated_field_encoding = EXPANDED]; M e = 5 [features.message_encoding = DELIMITED]; }"#)?
+    assert to_wire(r, "e.M", r#"{"a":0,"b":0,"c":[1],"d":[1],"e":{"a":2}}"#) == "10001a010120012b08022c"
+    assert to_json(r, "e.M", unhex("2b08022c")) == r#"{"a":0,"c":[],"d":[],"e":{"a":2,"c":[],"d":[]}}"#
+}
+
+priv const CHOICE: str = r#"syntax = "proto3"; package c; import "google/protobuf/struct.proto"; import "google/protobuf/wrappers.proto";
+message P { string payload = 1; int32 n = 2; repeated int32 list = 3; }
+message C { oneof o { P p = 1; P q = 2; string s = 3; } optional int32 maybe = 4; google.protobuf.Value v = 5; int32 plain = 6; P sub = 7;
+  google.protobuf.DoubleValue d = 8; repeated int32 many = 9; map<string, int32> m = 10; double f = 11; google.protobuf.NullValue nil = 12; }"#
+
+test "absent members and null" {
+    let r = one(CHOICE)?
+    let empty = "\"plain\":0,\"many\":[],\"m\":{},\"f\":0.0,\"nil\":null}"
+    assert to_json(r, "c.C", []) == "{$empty"
+    // An optional scalar counts as set when it is null, and a message does not.
+    assert to_wire(r, "c.C", r#"{"maybe":null,"v":null,"plain":null,"sub":null,"many":null,"m":null}"#) == "20002a020800"
+    assert to_json(r, "c.C", unhex("20002a020800")) == "{\"maybe\":0,\"v\":null,$empty"
+    assert to_wire(r, "c.C", r#"{"s":"a","p":{}}"#) == "! Failed to parse input according to type c.C: multiple fields provided for oneof 'o'"
+    assert to_wire(r, "c.C", r#"{"many":[1,null]}"#).starts_with("! ")
+    assert to_wire(r, "c.C", r#"{"m":{"a":null}}"#).starts_with("! ")
+    // Both names of a field work.
+    let s = one("syntax = \"proto3\"; message M { int32 post_image = 1; int32 x = 2 [json_name = \"why\"]; }")?
+    assert to_wire(s, "M", r#"{"post_image":1,"x":2}"#) == "08011002"
+    assert to_wire(s, "M", r#"{"postImage":1,"why":2}"#) == "08011002"
+}
+
+test "fields on the wire may repeat, split and come in any order" {
+    let r = one(CHOICE)?
+    let p = "\"n\":0,\"list\":[]}"
+    let empty = "\"plain\":0,\"many\":[],\"m\":{},\"f\":0.0,\"nil\":null}"
+    // The last member of a oneof wins.
+    assert to_json(r, "c.C", unhex("0a030a01611a0162")) == "{\"s\":\"b\",$empty"
+    assert to_json(r, "c.C", unhex("1a01620a030a0161")) == "{\"p\":{\"payload\":\"a\",$p,$empty"
+    // Two parts of one message are merged.
+    assert to_json(r, "c.C", unhex("0a030a0161 0a0410051801")) == "{\"p\":{\"payload\":\"a\",\"n\":5,\"list\":[1]},$empty"
+    // After another member, it starts again.
+    assert to_json(r, "c.C", unhex("0a030a0161 1a0162 0a021005")) == "{\"p\":{\"payload\":\"\",\"n\":5,\"list\":[]},$empty"
+    // Packed and unpacked numbers mix, and of two entries with one key the last counts.
+    assert to_json(r, "c.C", unhex("48014a02020348045205 0a01611001 52050a01621002 52050a01611003"))
+        == "{\"plain\":0,\"many\":[1,2,3,4],\"m\":{\"a\":3,\"b\":2},\"f\":0.0,\"nil\":null}"
+    // Unknown fields of every wire type are ignored.
+    assert to_json(r, "c.C", unhex("a00601 a1060000000000000000 a20601ff a306a00601a406 a50600000000 3001")) == "{\"plain\":1,\"many\":[],\"m\":{},\"f\":0.0,\"nil\":null}"
+    assert to_json(r, "c.C", unhex("59000000000000f87f")) == "{\"plain\":0,\"many\":[],\"m\":{},\"f\":\"NaN\",\"nil\":null}"
+    assert to_json(r, "c.C", unhex("420909000000000000f87f")) == "{\"plain\":0,\"d\":null,\"many\":[],\"m\":{},\"f\":0.0,\"nil\":null}"
+}
+
+test "damaged messages are refused" {
+    let r = one(CHOICE)?
+    for hex in ["08", "3000ff", "30", "30ffffffffffffffffff02", "30ffffffffffffffffffff01", "1a05", "1aff", "1affffffffffffffffff01", "1a01ff", "3201", "00", "0000", "a306", "a30608", "a306ac06", "2c", "0e", "0f"
+        "4a0180", "52030a0161ff", "5201", "52020801", "2a0911000000000000f07f", "ffffffffffff01", "590000"] {
+        let got = to_json(r, "c.C", unhex(hex))
+        assert got.starts_with("! Failed to parse response for type c.C: ")
+    }
+}
+
+test "nesting and output are limited" {
+    let r = one("syntax = \"proto3\"; message N { N n = 1; repeated Big b = 2; } message Big { ${std.text.join([" string a_long_field_name_$i = $i;" for i in 1..200u32], "")} }")?
+    let deep: Vec<u8> = []
+    for i in 0..400 {
+        let out = std.bytes.Bytes.new()
+        push_field(mut out, 1, deep)
+        deep = out.into_vec()
+        if i == 50 { assert to_json(r, "N", deep).starts_with("{\"n\":{\"n\"") }
+    }
+    assert to_json(r, "N", deep).ends_with("nested too deeply")
+    let groups: Vec<u8> = Vec.filled(100_000, 0x1b)
+    assert to_json(r, "N", groups).ends_with("nested too deeply")
+    // Two bytes become five thousand.
+    let wide: Vec<u8> = []
+    for _ in 0..20_000 { wide.push(0x12); wide.push(0) }
+    assert to_json(r, "N", wide).ends_with("too big as JSON")
+}
+
+test "numbers far apart are found too" {
+    let text = "syntax = \"proto3\"; message M {"
+    for i in 0..300u32 { text.push(" int32 f$i = ${i * 1_000_003 + 1};") }
+    let r = one("$text }")?
+    let m = r.messages[0]
+    assert m.by_number.is_empty()
+    for i in 0..300u32 { assert m.fields[m.find(i * 1_000_003 + 1).to_u64()].name == "f$i" }
+    assert m.find(2) == NONE && m.find(0) == NONE && m.find(0x1fff_ffff) == NONE
+}
+
+test "times" {
+    let r = one("syntax = \"proto3\"; package t; import \"google/protobuf/timestamp.proto\"; import \"google/protobuf/duration.proto\";")?
+    let stamp = "google.protobuf.Timestamp"
+    for (json, back) in [("1970-01-01T00:00:00Z", ""), ("0001-01-01T00:00:00Z", ""), ("9999-12-31T23:59:59.999999999Z", ""), ("2000-02-29T12:00:00.000100Z", ""), ("1969-12-31T23:59:59.500Z", "")
+        ("2016-12-31T23:59:60Z", "2016-12-31T23:59:59Z"), ("2024-01-01T01:30:00+01:30", "2024-01-01T00:00:00Z"), ("2023-12-31T23:00:00-01:00", "2024-01-01T00:00:00Z")
+        ("2024-01-01T00:00:00.1234567891Z", "2024-01-01T00:00:00.123456789Z")] {
+        let wire = to_wire(r, stamp, "\"$json\"")
+        assert to_json(r, stamp, unhex(wire)) == "\"${if back.is_empty() { json } else { back }}\""
+    }
+    for json in ["2023-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2024-13-01T00:00:00Z", "2024-01-00T00:00:00Z", "2024-01-01t00:00:00Z", "2024-01-01T00:00Z", "2024-01-01T24:00:00Z", "2024-01-01T00:00:00", "2024-01-01T00:00:00.Z", "2024-01-01T00:00:00+24:00", "0001-01-01T00:00:00+00:01", "0000-01-01T00:00:00Z", "2024-01-01T00:00:00Zz", ""] {
+        assert to_wire(r, stamp, "\"$json\"").starts_with("! ")
+    }
+    // Nanoseconds outside a second move into the seconds.
+    assert to_json(r, stamp, unhex("10ffffffffffffffffff01")) == "\"1969-12-31T23:59:59.999999999Z\""
+    assert to_json(r, stamp, unhex("1080a8d6b907")) == "\"1970-01-01T00:00:02Z\""
+    assert to_json(r, stamp, unhex("08ffffffffffffffff7f")).ends_with("timestamp out of range")
+    let span = "google.protobuf.Duration"
+    for json in ["0s", "1s", "-0.500s", "3.000001s", "-315576000000s"] { assert to_json(r, span, unhex(to_wire(r, span, "\"$json\""))) == "\"$json\"" }
+    for json in ["", "s", "1", ".5s", "1.s", "--1s", "1s ", "315576000001s", "99999999999999999999999s"] { assert to_wire(r, span, "\"$json\"").starts_with("! ") }
+    assert to_json(r, span, unhex("0880808080808080808001")).ends_with("duration out of range")
+}
+
+test "every day of 10000 years" {
+    let day = days_of(1, 1, 1)
+    assert day * 86_400 == FIRST_SECOND
+    for year in 1..10_000i64 {
+        for month in 1..13i64 {
+            assert days_of(year, month, 1) == day
+            day += month_days(year, month)
+        }
+        let out = std.bytes.Bytes.new()
+        push_timestamp(mut out, day * 86_400 - 1, 0)?
+        let text = std.text.from_utf8_lossy(out.view_of())
+        assert text.ends_with("-12-31T23:59:59Z\"")
+        assert parse_timestamp(text[1..text.len() - 1]) == .Some((day * 86_400 - 1, 0))
+    }
+}
+
+test "fields for a comparison with a GraphQL type" {
+    let r = one(SHOP)?
+    let f = r.fields(id(r, "shop.v1.Order"))
+    assert f[0].name == "items" && f[0].repeated && f[0].type_name == .Some("shop.v1.Item")
+    assert f[3].json == "byName" && f[3].map && !f[3].repeated
+    let entry = r.fields(f[3].of ?? 0)
+    assert entry[0].kind is .String && entry[1].type_name == .Some("shop.v1.Item")
+    assert f[5].oneof == .Some("pay") && f[5].optional
+    assert f[8].optional && f[8].oneof is .None
+    assert !f[9].optional && f[9].kind is .Bytes
+    let size = r.fields(id(r, "shop.v1.Item"))[2]
+    assert size.kind is .Enum && r.enum_values(size.of ?? 0) == ["SIZE_UNKNOWN", "SMALL", "LARGE", "BELOW"]
+    assert r.fields(99_999).is_empty() && r.enum_values(99_999).is_empty()
+}
+
+test "mistakes in a file have a place" {
+    for (text, want) in [
+        ("syntax = \"proto3\";\nmessage A {\n  B b = 1;\n}", "a.proto:3:3: 'B' is not defined")
+        ("syntax = \"proto4\";", "a.proto:1:10: syntax 'proto4' is not supported")
+        ("message A { int32 a = 1 }", "a.proto:1:25: expected ';', found '}'")
+        ("message A { int32 a = 0; }", "a.proto:1:23: a field number must be between 1 and 536870911")
+        ("message A { int32 a = 1; int32 b = 1; }", "'A' uses the field number 1 twice")
+        ("message A { int32 a = 1; int32 a = 2; }", "'A.a' is defined twice")
+        ("message A { int32 a_b = 1; int32 aB = 2; }", "two fields of 'A' have the JSON name 'aB'")
+        ("message A {}\nmessage A {}", "a.proto:2:9: 'A' is defined twice")
+        ("import \"b.proto\";", "a.proto:1:8: cannot find the import 'b.proto'")
+        ("message A {", "a.proto:1:12: expected a name, found the end of the file")
+        ("enum E {}", "a.proto:1:6: enum 'E' has no values")
+        ("message A { map<double, int32> m = 1; }", "a.proto:1:13: this type cannot be the key of a map")
+        ("/* a", "a.proto:1:1: the comment has no end")
+        ("option a = \"b", "a.proto:1:12: the string has no end")
+        ("service S { rpc A(S) returns (S); }", "a.proto:1:17: 'S' is not a message")
+        ("hello", "a.proto:1:1: expected a definition, found 'hello'")
+    ] { assert why(text) == want }
+    let deep = "${std.text.join(Vec.filled(100, "message A {"), "")}"
+    assert why(deep).ends_with("nested too deeply")
+}
+
+test "names resolve from the inside out" {
+    let r = one(r#"syntax = "proto3"; package a.b; message X { int32 outer = 1; }
+        message M { message X { int32 inner = 1; } X x = 1; .a.b.X y = 2; b.X z = 3; M.X w = 4; }
+        service stream { rpc One(stream M) returns (M) { option (o) = { a: "}" b { c: 1 } }; option deprecated = true; } }"#)?
+    let f = r.fields(id(r, "a.b.M"))
+    let names: Vec<str> = []
+    for x in f { names.push(x.type_name.clone() ?? "") }
+    assert names == ["a.b.M.X", "a.b.X", "a.b.X", "a.b.M.X"]
+    assert r.method_names() == ["a.b.stream.One"]
+}
+
+test "one file under two paths, and two files that disagree" {
+    let text = "syntax = \"proto3\"; message A {}"
+    assert load([File { name: "a.proto", text: text.clone() }, File { name: "x/a.proto", text: text.clone() }])?.message("A") is .Some(_)
+    let twice = try { let _ = load([File { name: "a.proto", text: text.clone() }, File { name: "b.proto", text: "$text " }])?; "" } catch { Bad { msg } => msg }
+    assert twice == "b.proto:1:28: 'A' is defined twice"
+    let from = File { name: "b.proto", text: "import \"deep/dir/c.proto\"; message B { C c = 1; }" }
+    assert load([from, File { name: "../c.proto", text: "message C {}" }])?.message("B") is .Some(_)
+}
+
+priv fn file_of(name: str, dependency: str, field_type: str) -> Vec<u8> {
+    let field = std.bytes.Bytes.new()
+    push_field(mut field, 1, "f")
+    field.push_bytes(b"\x18\x01\x20\x01\x28\x0b")
+    push_field(mut field, 6, field_type)
+    let message = std.bytes.Bytes.new()
+    push_field(mut message, 1, "M_$name")
+    if !field_type.is_empty() { push_field(mut message, 2, field.view_of()) }
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, 1, name)
+    push_field(mut out, 2, "p")
+    if !dependency.is_empty() { push_field(mut out, 3, dependency) }
+    push_field(mut out, 4, message.view_of())
+    push_field(mut out, 12, "proto3")
+    out.into_vec()
+}
+
+test "descriptors arrive in any order" {
+    let r = load([])?
+    r.add_descriptors(file_of("a", "b", ".p.M_b"))?
+    assert r.missing() == ["b"]
+    r.add_descriptors(file_of("b", "google/protobuf/empty.proto", ".google.protobuf.Empty"))?
+    assert r.missing().is_empty()
+    assert to_json(r, "p.M_a", unhex("0a020a00")) == r#"{"f":{"f":{}}}"#
+    // The same file again changes nothing.
+    r.add_descriptors(file_of("b", "", ""))?
+    let lost = try { r.add_descriptors(file_of("c", "", ".p.Nope"))?; "" } catch { Bad { msg } => msg }
+    assert lost == "c: p.M_c.f: '.p.Nope' is not defined"
+}
+
+test "reflection" {
+    assert frame(reflect_symbol("news.NewsService")) == b"\x00\x00\x00\x00\x12\"\x10news.NewsService".to_vec()
+    assert frame(reflect_file("news_dto.proto")) == b"\x00\x00\x00\x00\x10\x1a\x0enews_dto.proto".to_vec()
+    assert frame(reflect_list()) == b"\x00\x00\x00\x00\x02:\x00".to_vec()
+    // A reply that Tailcall recorded.
+    let reply = std.enc.base64_decode_vec(std.bytes.of_str("AAAAAEYSAjoAMkAKEgoQbmV3cy5OZXdzU2VydmljZQoqCihncnBjLnJlZmxlY3Rpb24udjFhbHBoYS5TZXJ2ZXJSZWZsZWN0aW9u"), .Standard)?
+    assert reflect_services(unframe_one(reply)?)? == ["news.NewsService", "grpc.reflection.v1alpha.ServerReflection"]
+    assert reflect_reply(unhex("22060a0161 0a0162"))? == [b"a".to_vec(), b"b".to_vec()]
+    let refused = try { let _ = reflect_reply(unhex("3a0608051202 6e6f"))?; "" } catch { Bad { msg } => msg }
+    assert refused == "the reflection service replied: no (code 5)"
+    assert (try { let _ = reflect_reply([])?; false } catch { Bad { .. } => true })
+}
+
+test "framing" {
+    let two = frame(b"ab")
+    two.push_bytes(frame([]))
+    assert unframe(two)? == [b"ab".to_vec(), []]
+    assert unframe([])?.is_empty()
+    for (body, want) in [(b"\x01\x00\x00\x00\x00".to_vec(), "compressed"), (b"\x00\x00\x00\x00\x02a".to_vec(), "cut off"), (b"\x00\xff\xff\xff\xffa".to_vec(), "cut off"), (b"\x00\x00".to_vec(), "cut off"), (b"<html>".to_vec(), "not gRPC")] {
+        let got = try { let _ = unframe(body)?; "" } catch { Bad { msg } => msg }
+        assert got.contains(want)
+    }
+    assert (try { let _ = unframe_one(two)?; "" } catch { Bad { msg } => msg }) == "the gRPC response has more than one message"
+    assert (try { let _ = unframe_one([])?; "" } catch { Bad { msg } => msg }) == "Empty response"
+    let r = one(SCALARS)?
+    let doc = tape.Doc.parse_str("{\"integer32\":5}")?
+    assert r.encode_frame(id(r, "scalars.Item"), doc, 0)? == frame(r.encode(id(r, "scalars.Item"), doc, 0)?)
+}
+
+priv fn status(r: Registry, b: [u8]) -> str { std.text.from_utf8_lossy(decode_status(r, b) ?? b"none".to_vec()) }
+
+priv fn any(ty: str, value: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    push_field(mut b, 1, "x/$ty")
+    push_field(mut b, 2, value)
+    b.into_vec()
+}
+
+test "status details" {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str("CAMSDWVycm9yIG1lc3NhZ2UaPgordHlwZS5nb29nbGVhcGlzLmNvbS9ncmVldGluZ3MuRXJyVmFsaWRhdGlvbhIPCg1lcnJvciBkZXRhaWxz"), .Standard)?
+    // Tailcall leaves out a detail whose type it does not know.
+    assert status(load([])?, bytes) == r#"{"code":3,"message":"error message","details":[]}"#
+    let r = one("syntax = \"proto3\"; package greetings; import \"google/protobuf/duration.proto\"; message ErrValidation { string error = 1; int32 n = 2; repeated int32 l = 3; }")?
+    assert status(r, bytes) == r#"{"code":3,"message":"error message","details":[{"error":"error details"}]}"#
+    // A broken detail is left out, and the ones around it stay.
+    let b = std.bytes.Bytes.new()
+    push_field(mut b, 3, any("google.protobuf.Duration", unhex("0801")))
+    push_field(mut b, 3, any("greetings.ErrValidation", unhex("0aff")))
+    push_field(mut b, 3, any("greetings.ErrValidation", unhex("1002")))
+    assert status(r, b.view_of()) == r#"{"code":0,"message":"","details":["1s",{"n":2}]}"#
+    assert decode_status(r, unhex("08")) is .None
+    assert status(r, []) == r#"{"code":0,"message":"","details":[]}"#
+}
+
+priv fn damage(s: [u8], mut rng: std.rand.Rng) -> Vec<u8> {
+    let out = s.to_vec()
+    for _ in 0..1 + rng.below(4) {
+        if out.is_empty() { break }
+        let at = rng.below(out.len())
+        match rng.below(4) {
+            0 => out[at] = rng.below(256).to_u8(),
+            1 => out[at] = [0u8, 1, 127, 128, 255, 11, 12][rng.below(7)],
+            2 => { let from = rng.below(out.len()); let piece = out.view_of()[std.num.min(at, from)..std.num.max(at, from)].to_vec(); out.push_bytes(piece) }
+            _ => out.truncate(at),
+        }
+    }
+    out
+}
+
+test "damaged messages never trap, and what is read is JSON" (seed: u64) {
+    let shop = one(SHOP)?
+    let old = one(LEGACY)?
+    let order = unhex(std.text.join(ORDER.to_vec(), ""))
+    let rng = std.rand.seeded(seed + 1)
+    let good: u64 = 0
+    for i in 0..1500u64 {
+        let (name, bytes) = if i % 3 == 0 { ("legacy.Old", damage(unhex(OLD), mut rng)) } else { ("shop.v1.Order", damage(order, mut rng)) }
+        let _ = decode_status(shop, bytes)
+        let _ = try { unframe(bytes)?.len() + reflect_reply(bytes)?.len() + reflect_services(bytes)?.len() } catch { Bad { .. } => 0 }
+        if (if i % 3 == 0 { there_and_back(old, name, bytes)? } else { there_and_back(shop, name, bytes)? }) { good += 1 }
+    }
+    assert good > 50
+}
+
+/// Whether the bytes could be read.
+priv fn there_and_back(r: Registry, name: str, bytes: [u8]) -> bool fails { Bad, tape.Bad } {
+    let m = id(r, name)
+    let json = r.decode(m, bytes) catch { Bad { .. } => return false }
+    let doc = tape.Doc.parse(json)?
+    // What came out can go in again, unless a name has no way back or a number has no place in JSON.
+    let again = r.encode(m, doc, 0) catch { Bad { .. } => return true }
+    assert r.decode(m, again)? == doc.bytes
+    true
+}
+
+test "an option can hold any bytes, a JSON name cannot" {
+    let _ = one("syntax = \"proto2\"; package a; message M { optional bytes b = 1 [default = \"\\xfe\\377\"]; }")?
+    assert why("syntax = \"proto3\"; package a; message M { bytes b = 1 [json_name = \"\\xfe\"]; }").ends_with("the string is not valid UTF-8")
+}
+
+test "a loose reply ignores the length" {
+    assert unframe_loose(b"\x00\x00\x00\x00t\x08\x01")? == b"\x08\x01"
+    assert (try { let _ = unframe_loose(b"\x00\x00")?; "" } catch { Bad { msg } => msg }) == "Empty response"
+}
+
+test "damaged sources and descriptors never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed + 100)
+    let file = unhex(std.text.join(SHOP_FILE.to_vec(), ""))
+    for i in 0..300u64 {
+        let text = std.text.from_utf8_lossy(damage(std.bytes.of_str(if i % 2 == 0 { SHOP } else { LEGACY }), mut rng))
+        let _ = why(text)
+        let _ = try { imports(text)?.len() } catch { Bad { .. } => 0 }
+        let r = load([])?
+        let _ = try { r.add_descriptors(damage(file, mut rng))?; "" } catch { Bad { msg } => msg }
+        let bytes = damage(unhex(std.text.join(ORDER.to_vec(), "")), mut rng)
+        for m in 0..r.messages.len() { let _ = r.fields(m.to_u32()); let _ = try { r.decode(m.to_u32(), bytes)?.len() } catch { Bad { .. } => 0 } }
+    }
+}
+
+test "damaged JSON never traps" (seed: u64) {
+    let r = one(SHOP)?
+    let m = id(r, "shop.v1.Order")
+    let json = r.decode(m, unhex(std.text.join(ORDER.to_vec(), "")))?
+    let rng = std.rand.seeded(seed + 200)
+    for _ in 0..1500 {
+        let bytes = json.clone()
+        for _ in 0..1 + rng.below(3) { bytes[rng.below(bytes.len())] = b"0-9.\"{}[],:eE nullZT"[rng.below(20)] }
+        let doc = tape.Doc.parse(bytes) catch { tape.Bad { .. } => continue }
+        let node = rng.below(doc.nodes.len()).to_u32()
+        for at in [0u32, node] { let _ = try { r.encode(m, doc, at)?.len() } catch { Bad { .. } => 0 } }
+    }
+}

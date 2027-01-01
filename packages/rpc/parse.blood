@@ -1,0 +1,558 @@
+/// Reads .proto sources: proto2, proto3, and editions with the features that change the encoding.
+namespace rpc
+
+@derive(Copy)
+enum Tok { End, Word, Number, Text, Sign }
+
+struct Parser {
+    file: str,
+    src: [u8],
+    at: u64 = 0,
+    line: u64 = 1,
+    line_start: u64 = 0,
+    tok: Tok = .End,
+    start: u64 = 0,
+    end: u64 = 0,
+    /// Where the token begins.
+    row: u64 = 1,
+    col: u64 = 1,
+    depth: u64 = 0,
+}
+
+/// Messages and braces inside each other.
+priv const MAX_NESTING: u64 = 64
+
+/// What decides how a field is encoded. Inherited by everything inside.
+@derive(Copy)
+struct Features { presence: bool, required: bool = false, packed: bool, delimited: bool = false }
+
+struct Import { path: str, place: str }
+
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+fn Parser.place(p: Parser) -> str {
+    let file = if p.file.is_empty() { "" } else { "${p.file}:" }
+    "$file${p.row}:${p.col}"
+}
+
+fn Parser.bad(p: Parser, msg: str) -> Bad { Bad { msg: "${p.place()}: $msg" } }
+
+fn Parser.expected(p: Parser, want: str) -> Bad {
+    let got = if p.tok is .End { "the end of the file" } else if p.end - p.start > 40 { "this" } else { "'${p.text()}'" }
+    p.bad("expected $want, found $got")
+}
+
+priv fn start(file: str, src: [u8]) -> Parser fails { Bad } {
+    let p = Parser { file: file.clone(), src }
+    // A byte order mark.
+    if src.len() >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { p.at = 3; p.line_start = 3 }
+    p.next()?
+    p
+}
+
+/// Steps over white space and comments.
+fn Parser.blank(mut p: Parser) fails { Bad } {
+    let s = p.src
+    let n = s.len()
+    while p.at < n {
+        let b = s[p.at]
+        if b == '\n' { p.at += 1; p.line += 1; p.line_start = p.at }
+        else if b == ' ' || b == '\t' || b == '\r' || b == 11 || b == 12 { p.at += 1 }
+        else if b == '/' && p.at + 1 < n && s[p.at + 1] == '/' { while p.at < n && s[p.at] != '\n' { p.at += 1 } }
+        else if b == '/' && p.at + 1 < n && s[p.at + 1] == '*' {
+            p.row = p.line
+            p.col = p.at - p.line_start + 1
+            p.at += 2
+            while true {
+                if p.at + 1 >= n { fail p.bad("the comment has no end") }
+                if s[p.at] == '*' && s[p.at + 1] == '/' { p.at += 2; break }
+                p.at += 1
+                if s[p.at - 1] == '\n' { p.line += 1; p.line_start = p.at }
+            }
+        } else { return }
+    }
+}
+
+fn Parser.next(mut p: Parser) fails { Bad } {
+    p.blank()?
+    let s = p.src
+    let n = s.len()
+    p.start = p.at
+    p.row = p.line
+    p.col = p.at - p.line_start + 1
+    if p.at >= n { p.tok = .End; p.end = p.at; return }
+    let b = s[p.at]
+    if letter(b) {
+        p.tok = .Word
+        while p.at < n && (letter(s[p.at]) || tape.is_digit(s[p.at])) { p.at += 1 }
+    } else if tape.is_digit(b) || (b == '.' && p.at + 1 < n && tape.is_digit(s[p.at + 1])) {
+        p.tok = .Number
+        while p.at < n && (letter(s[p.at]) || tape.is_digit(s[p.at]) || s[p.at] == '.') {
+            let e = s[p.at] == 'e' || s[p.at] == 'E'
+            p.at += 1
+            if e && p.at < n && (s[p.at] == '+' || s[p.at] == '-') { p.at += 1 }
+        }
+    } else if b == '"' || b == 39 {
+        p.tok = .Text
+        p.at += 1
+        while true {
+            if p.at >= n || s[p.at] == '\n' { fail p.bad("the string has no end") }
+            if s[p.at] == b { p.at += 1; break }
+            p.at += if s[p.at] == 92 && p.at + 1 < n && s[p.at + 1] != '\n' { 2 } else { 1 }
+        }
+    } else { p.tok = .Sign; p.at += 1 }
+    p.end = p.at
+}
+
+fn Parser.text(p: Parser) -> str { std.text.from_utf8_lossy(p.src[p.start..p.end]) }
+
+fn Parser.is(p: Parser, sign: u8) -> bool { p.tok is .Sign && p.src[p.start] == sign }
+
+fn Parser.eat(mut p: Parser, sign: u8) -> bool fails { Bad } {
+    if !p.is(sign) { return false }
+    p.next()?
+    true
+}
+
+fn Parser.need(mut p: Parser, sign: u8, want: str) fails { Bad } { if !p.eat(sign)? { fail p.expected(want) } }
+
+fn Parser.end_of(mut p: Parser) fails { Bad } { p.need(';', "';'")? }
+
+fn Parser.word(mut p: Parser) -> str fails { Bad } {
+    if !(p.tok is .Word) { fail p.expected("a name") }
+    let w = p.text()
+    p.next()?
+    w
+}
+
+/// A name with dots, after the first word if that was read already.
+fn Parser.name(mut p: Parser, first: str) -> str fails { Bad } {
+    let out = first.clone()
+    if first.is_empty() {
+        if p.eat('.')? { out.push(".") }
+        out.push(p.word()?)
+    }
+    while p.eat('.')? { out.push("."); out.push(p.word()?) }
+    if out.len() > MAX_NAME { fail p.bad("the name is too long") }
+    out
+}
+
+fn Parser.integer(mut p: Parser) -> i64 fails { Bad } {
+    let minus = p.eat('-')?
+    if !(p.tok is .Number) { fail p.expected("a number") }
+    let t = p.text()
+    let v: u64 = try {
+        if t.starts_with("0x") || t.starts_with("0X") { std.num.parse_u64_radix(t[2..t.len()], 16)? }
+        else if t.len() > 1 && t.starts_with("0") { std.num.parse_u64_radix(t, 8)? }
+        else { std.num.parse_u64(t)? }
+    } catch { _ => fail p.expected("a whole number") }
+    if v > 0x8000_0000 { fail p.bad("the number is too big") }
+    p.next()?
+    if minus { -v.to_i64() } else { v.to_i64() }
+}
+
+fn Parser.field_number(mut p: Parser) -> u32 fails { Bad } {
+    p.need('=', "'='")?
+    let (row, col) = (p.row, p.col)
+    let n = p.integer()?
+    if n < 1 || n > MAX_NUMBER.to_i64() { fail bad("${p.file}:$row:$col: a field number must be between 1 and $MAX_NUMBER") }
+    n.to_u32()
+}
+
+fn Parser.string(mut p: Parser) -> str fails { Bad } {
+    std.bytes.to_str(p.raw_string()?) catch { _ => fail p.bad("the string is not valid UTF-8") }
+}
+
+/// One or more strings next to each other.
+fn Parser.raw_string(mut p: Parser) -> Vec<u8> fails { Bad } {
+    if !(p.tok is .Text) { fail p.expected("a string") }
+    let out: Vec<u8> = []
+    while p.tok is .Text {
+        unquote(p.src[p.start + 1..p.end - 1], mut out)
+        p.next()?
+    }
+    out
+}
+
+priv fn unquote(s: [u8], mut out: Vec<u8>) {
+    let n = s.len()
+    let at: u64 = 0
+    while at < n {
+        if s[at] != 92 || at + 1 >= n { out.push(s[at]); at += 1; continue }
+        let e = s[at + 1]
+        at += 2
+        if e == 'n' { out.push(10) } else if e == 't' { out.push(9) } else if e == 'r' { out.push(13) }
+        else if e == 'x' || e == 'X' {
+            let v: u32 = 0
+            let k: u64 = 0
+            while k < 2 && at < n && tape.hex(s[at]) < 16 { v = v * 16 + tape.hex(s[at]); at += 1; k += 1 }
+            out.push(v.to_u8())
+        } else if e >= '0' && e <= '7' {
+            let v = (e - '0').to_u32()
+            let k: u64 = 1
+            while k < 3 && at < n && s[at] >= '0' && s[at] <= '7' { v = v * 8 + (s[at] - '0').to_u32(); at += 1; k += 1 }
+            out.push((v & 255).to_u8())
+        } else { out.push(e) }
+    }
+}
+
+/// Steps over everything up to the `;` or the closing brace of a statement.
+fn Parser.skip(mut p: Parser) fails { Bad } {
+    let depth: u64 = 0
+    while true {
+        if p.tok is .End { fail p.expected("';'") }
+        if p.is('{') { depth += 1 }
+        if p.is('}') {
+            if depth == 0 { fail p.expected("';'") }
+            depth -= 1
+        }
+        let last = depth == 0 && p.is(';')
+        p.next()?
+        if last { return }
+    }
+}
+
+/// An option as `name = value`. A value in braces is stepped over and comes back as `{}`.
+fn Parser.option(mut p: Parser) -> (str, str) fails { Bad } {
+    let name = ""
+    while true {
+        if p.eat('(')? { name.push("(${p.name("")?})"); p.need(')', "')'")? } else { name.push(p.word()?) }
+        if !p.eat('.')? { break }
+        name.push(".")
+    }
+    p.need('=', "'='")?
+    if p.tok is .Text {
+        if name == "json_name" { return (name, p.string()?) }
+        // The default of a bytes field can be any bytes. Nothing reads it.
+        return (name, std.text.from_utf8_lossy(p.raw_string()?))
+    }
+    if p.is('{') {
+        let depth: u64 = 0
+        while true {
+            if p.tok is .End { fail p.expected("'}'") }
+            if p.is('{') { depth += 1 }
+            if p.is('}') { depth -= 1 }
+            p.next()?
+            if depth == 0 { return (name, "{}") }
+        }
+    }
+    let value = if p.eat('-')? { "-" } else { let _ = p.eat('+')?; "" }
+    if !(p.tok is .Word | .Number) { fail p.expected("a value") }
+    value.push(p.text())
+    p.next()?
+    (name, value)
+}
+
+/// Applies an option if it is a feature.
+fn Parser.feature(p: Parser, name: str, value: str, mut f: Features) fails { Bad } {
+    if name == "features" { fail p.bad("write 'features.<name> = <value>' instead of a block") }
+    match name {
+        "features.field_presence" => {
+            f.presence = value != "IMPLICIT"
+            f.required = value == "LEGACY_REQUIRED"
+        }
+        "features.repeated_field_encoding" => f.packed = value != "EXPANDED",
+        "features.message_encoding" => f.delimited = value == "DELIMITED",
+        _ => (),
+    }
+}
+
+fn Parser.enter(mut p: Parser) fails { Bad } {
+    if p.depth >= MAX_NESTING { fail p.bad("nested too deeply") }
+    p.depth += 1
+}
+
+priv fn join(scope: str, name: str) -> str { if scope.is_empty() { name.clone() } else { "$scope.$name" } }
+
+/// The `import` at the current token.
+fn Parser.import(mut p: Parser) -> Import fails { Bad } {
+    p.next()?
+    if p.tok is .Word {
+        let w = p.text()
+        if w != "public" && w != "weak" && w != "option" { fail p.expected("a string") }
+        p.next()?
+    }
+    let place = p.place()
+    let path = p.string()?
+    p.end_of()?
+    Import { path, place }
+}
+
+/// The files that a source imports, so that the caller can read them. Google's own files, which
+/// start with `google/protobuf/`, are built in and left out.
+pub fn imports(text: str) -> Vec<str> fails { Bad } {
+    let p = start("", text)?
+    let out: Vec<str> = []
+    while !(p.tok is .End) {
+        if !(p.tok is .Word) || p.text() != "import" { p.statement()?; continue }
+        let i = p.import()?
+        if google_file(i.path) is .None && !out.contains(i.path) { out.push(i.path) }
+    }
+    out
+}
+
+/// Steps over one statement, with or without a block.
+fn Parser.statement(mut p: Parser) fails { Bad } {
+    let depth: u64 = 0
+    while !(p.tok is .End) {
+        if p.is('{') { depth += 1 }
+        if p.is('}') { depth = std.num.max(depth, 1) - 1 }
+        let last = depth == 0 && (p.is(';') || p.is('}'))
+        p.next()?
+        if last { return }
+    }
+}
+
+fn Registry.parse_file(mut r: Registry, file: str, text: str) -> Vec<Import> fails { Bad } {
+    let p = start(file, text)?
+    let found: Vec<Import> = []
+    let package = ""
+    let f = Features { presence: true, packed: false }
+    if p.tok is .Word && (p.text() == "syntax" || p.text() == "edition") {
+        let word = p.word()?
+        p.need('=', "'='")?
+        let place = p.place()
+        let v = p.string()?
+        if word == "syntax" && v == "proto3" { f = Features { presence: false, packed: true } }
+        else if word == "edition" && (v == "2023" || v == "2024") { f = Features { presence: true, packed: true } }
+        else if word != "syntax" || v != "proto2" { fail bad("$place: $word '$v' is not supported") }
+        p.end_of()?
+    }
+    while !(p.tok is .End) {
+        if p.eat(';')? { continue }
+        if !(p.tok is .Word) { fail p.expected("a definition") }
+        match p.text() {
+            "import" => found.push(p.import()?),
+            "package" => {
+                p.next()?
+                if !package.is_empty() { fail p.bad("the file has two packages") }
+                package = p.name("")?
+                p.end_of()?
+            }
+            "option" => {
+                p.next()?
+                let (name, value) = p.option()?
+                p.feature(name, value, mut f)?
+                p.end_of()?
+            }
+            "service" => r.parse_service(mut p, package)?,
+            _ => if !r.parse_type(mut p, package, f)? { fail p.expected("a definition") },
+        }
+    }
+    found
+}
+
+/// A `message`, `enum` or `extend`. Returns false if there is none of them.
+fn Registry.parse_type(mut r: Registry, mut p: Parser, scope: str, f: Features) -> bool fails { Bad } {
+    match p.text() {
+        // Visibility, from edition 2024. Everything is visible here.
+        "export" | "local" => { p.next()?; r.parse_type(mut p, scope, f)? }
+        "message" => {
+            p.next()?
+            let place = p.place()
+            let id = r.add_message(join(scope, p.word()?), place)?
+            r.parse_body(mut p, id, f)?
+            true
+        }
+        "enum" => { p.next()?; r.parse_enum(mut p, scope)?; true }
+        "extend" => { p.next()?; r.parse_extend(mut p, scope, f)?; true }
+        _ => false,
+    }
+}
+
+fn Registry.parse_body(mut r: Registry, mut p: Parser, id: u32, inherited: Features) fails { Bad } {
+    p.enter()?
+    p.need('{', "'{'")?
+    let f = inherited
+    let me = r.messages[id.to_u64()].name.clone()
+    while !p.eat('}')? {
+        if p.eat(';')? { continue }
+        let word = if p.tok is .Word { p.text() } else { "" }
+        match word {
+            "option" => {
+                p.next()?
+                let (name, value) = p.option()?
+                p.feature(name, value, mut f)?
+                p.end_of()?
+            }
+            "reserved" | "extensions" => p.skip()?,
+            "oneof" => {
+                p.next()?
+                let oneof = r.messages[id.to_u64()].oneofs.len().to_u32()
+                r.messages[id.to_u64()].oneofs.push(p.word()?)
+                p.need('{', "'{'")?
+                while !p.eat('}')? {
+                    if p.eat(';')? { continue }
+                    if p.tok is .Word && p.text() == "option" { p.skip()?; continue }
+                    r.parse_field(mut p, .Member { of: id, oneof }, me, f)?
+                }
+            }
+            _ => if word.is_empty() || !r.parse_type(mut p, me, f)? { r.parse_field(mut p, .Plain { of: id }, me, f)? },
+        }
+    }
+    p.depth -= 1
+}
+
+/// Where a field goes.
+enum Home { Plain { of: u32 }, Member { of: u32, oneof: u32 }, Extension { to: str } }
+
+fn Registry.parse_field(mut r: Registry, mut p: Parser, home: Home, scope: str, inherited: Features) fails { Bad } {
+    let place = p.place()
+    let f = inherited
+    let field = Field { number: 0, name: "", json: "" }
+    let plain = !(home is .Member { .. })
+    let word = if p.tok is .Word { p.word()? } else { "" }
+    if plain && (word == "optional" || word == "required" || word == "repeated") {
+        if word == "repeated" { field.repeated = true } else { f.presence = true }
+        f.required = word == "required"
+        word = if p.tok is .Word { p.word()? } else { "" }
+    }
+    let ty = ""
+    let map = word == "map" && p.is('<')
+    let of: u32 = match home { .Plain(of) => of, .Member { of, .. } => of, .Extension(_) => NONE }
+    if map {
+        if of == NONE || field.repeated || !plain { fail p.bad("a map is not allowed here") }
+        p.next()?
+        let key = scalar_of(p.word()?) ?? Kind.Message
+        if !is_key(key) { fail bad("$place: this type cannot be the key of a map") }
+        p.need(',', "','")?
+        let value = p.name("")?
+        p.need('>', "'>'")?
+        field.name = p.word()?
+        // The entry is a message of its own on the wire.
+        let entry = capital(json_name(field.name))
+        entry.push("Entry")
+        let id = r.add_message("$scope.$entry", place)?
+        r.messages[id.to_u64()].entry = true
+        r.add_field(id, Field { number: 1, name: "key", json: "key", kind: key, presence: inherited.presence }, "", scope, place)
+        let of_value = scalar_of(value)
+        r.add_field(id, Field { number: 2, name: "value", json: "value", kind: of_value ?? Kind.Message, presence: inherited.presence }, if of_value is .None { value } else { "" }, scope, place)
+        field.repeated = true
+        ty = ".$scope.$entry"
+    } else if word == "group" && p.tok is .Word {
+        let name = p.word()?
+        field.name = std.text.ascii_lower_str(name)
+        field.group = true
+        ty = ".${join(scope, name)}"
+    } else {
+        ty = p.name(word)?
+        if scalar_of(ty) is .Some(k) { field.kind = k; ty = "" }
+        field.name = p.word()?
+    }
+    field.number = p.field_number()?
+    field.json = json_name(field.name)
+    if p.eat('[')? {
+        while true {
+            let (name, value) = p.option()?
+            p.feature(name, value, mut f)?
+            if name == "packed" { f.packed = value == "true" }
+            if name == "json_name" { field.json = value }
+            if !p.eat(',')? { break }
+        }
+        p.need(']', "']'")?
+    }
+    if field.group {
+        let id = r.add_message(ty[1..ty.len()].clone(), place)?
+        r.parse_body(mut p, id, inherited)?
+    } else { p.end_of()? }
+    // Ignored for an enum, which has no content of its own to delimit.
+    if f.delimited && !ty.is_empty() && !map { field.group = true }
+    field.packed = f.packed && field.repeated && !(field.kind is .String | .Bytes)
+    field.presence = !field.repeated && f.presence
+    field.required = !field.repeated && f.required
+    match home {
+        .Plain(_) => r.add_field(of, field, ty, scope, place),
+        .Member { oneof, .. } => {
+            field.oneof = oneof
+            field.presence = true
+            field.required = false
+            r.add_field(of, field, ty, scope, place)
+        }
+        .Extension(to) => {
+            extension_names(mut field, scope)
+            r.extends.push(Extend { to: to.clone(), field, ty, scope: scope.clone(), place })
+        }
+    }
+}
+
+/// An extension has its full name in brackets.
+priv fn extension_names(mut f: Field, scope: str) {
+    f.name = "[${join(scope, f.name)}]"
+    f.json = f.name.clone()
+    f.presence = !f.repeated
+    f.extension = true
+}
+
+priv fn capital(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    if b.len() > 0 && b[0] >= 'a' && b[0] <= 'z' { b[0] = b[0] - 32 }
+    std.text.from_utf8_lossy(b)
+}
+
+fn Registry.parse_extend(mut r: Registry, mut p: Parser, scope: str, f: Features) fails { Bad } {
+    let to = p.name("")?
+    p.need('{', "'{'")?
+    while !p.eat('}')? {
+        if p.eat(';')? { continue }
+        r.parse_field(mut p, .Extension { to: to.clone() }, scope, f)?
+    }
+}
+
+fn Registry.parse_enum(mut r: Registry, mut p: Parser, scope: str) fails { Bad } {
+    let place = p.place()
+    let name = p.word()?
+    p.need('{', "'{'")?
+    let values: Vec<EnumValue> = []
+    while !p.eat('}')? {
+        if p.eat(';')? { continue }
+        let word = p.word()?
+        // A value can have any name, and then `=` comes next.
+        if !p.is('=') && (word == "option" || word == "reserved") { p.skip()?; continue }
+        p.need('=', "'='")?
+        let n = p.integer()?
+        if n > 0x7fff_ffff { fail p.bad("the number is too big") }
+        values.push(EnumValue { name: word, number: n.to_i32() })
+        if p.eat('[')? {
+            while true { let _ = p.option()?; if !p.eat(',')? { break } }
+            p.need(']', "']'")?
+        }
+        p.end_of()?
+    }
+    r.add_enum(join(scope, name), values, place)?
+}
+
+fn Registry.parse_service(mut r: Registry, mut p: Parser, scope: str) fails { Bad } {
+    p.next()?
+    let place = p.place()
+    let service = join(scope, p.word()?)
+    r.declare(service, .Service, place)?
+    p.need('{', "'{'")?
+    while !p.eat('}')? {
+        if p.eat(';')? { continue }
+        let word = p.word()?
+        if word == "option" { p.skip()?; continue }
+        if word != "rpc" { fail p.bad("expected 'rpc', found '$word'") }
+        let place = p.place()
+        let name = p.word()?
+        let (client_streaming, input) = p.side()?
+        if p.word()? != "returns" { fail bad("$place: expected 'returns' after the input of '$name'") }
+        let (server_streaming, output) = p.side()?
+        if p.is('{') {
+            p.next()?
+            while !p.eat('}')? { if !p.eat(';')? { p.skip()? } }
+        } else { p.end_of()? }
+        let method = Method { path: "/$service/$name", input: NONE, output: NONE, client_streaming, server_streaming }
+        r.calls.push(Call { full: "$service.$name", method, input, output, scope: service.clone(), place })
+    }
+}
+
+/// `(stream Type)`
+fn Parser.side(mut p: Parser) -> (bool, str) fails { Bad } {
+    p.need('(', "'('")?
+    let word = if p.tok is .Word { p.word()? } else { "" }
+    // `(stream.Type)` names a type of the package `stream`.
+    let stream = word == "stream" && !p.is(')') && !(p.is('.') && letter(p.src[p.start - 1]))
+    let name = p.name(if stream { "" } else { word })?
+    p.need(')', "')'")?
+    (stream, name)
+}

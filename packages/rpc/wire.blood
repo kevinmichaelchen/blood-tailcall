@@ -1,0 +1,250 @@
+/// The protobuf wire format, message framing, and server reflection.
+namespace rpc
+
+/// Messages and groups inside each other. The same limit as in Tailcall.
+priv const MAX_DEPTH: u64 = 100
+/// Offsets are 32 bits wide.
+priv const MAX_INPUT: u64 = 0xffff_0000
+
+priv const VARINT: u8 = 0
+priv const FIXED64: u8 = 1
+priv const BYTES: u8 = 2
+priv const GROUP: u8 = 3
+priv const GROUP_END: u8 = 4
+priv const FIXED32: u8 = 5
+
+/// One field on the wire. `value` holds a number, or the range of the bytes as `from << 32 | to`.
+@derive(Copy)
+struct Item { number: u32, wire: u8, value: u64 }
+
+@inline
+priv fn pack(from: u64, to: u64) -> u64 { from << 32 | to }
+
+/// The bytes of a length-delimited item or a group.
+@inline
+priv fn part(data: [u8], value: u64) -> [u8] { data[value >> 32..value & 0xffff_ffff] }
+
+priv fn short() -> Bad { bad("the message is cut off") }
+
+@overflow(wrap)
+priv fn read_varint(data: [u8], mut at: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= data.len() { fail short() }
+        let b = data[at]
+        at += 1
+        if shift == 63 && b > 1 { fail bad("invalid varint") }
+        v |= (b & 127).to_u64() << shift
+        if b < 128 { return v }
+        shift += 7
+    }
+}
+
+@overflow(wrap)
+priv fn read_fixed(data: [u8], mut at: u64, size: u64) -> u64 fails { Bad } {
+    if data.len() - at < size { fail short() }
+    let v: u64 = 0
+    for i in 0..size { v |= data[at + i].to_u64() << i * 8 }
+    at += size
+    v
+}
+
+priv fn read_size(data: [u8], mut at: u64) -> u64 fails { Bad } {
+    let n = read_varint(data, mut at)?
+    if n > data.len() - at { fail short() }
+    n
+}
+
+/// The next field, or `None` at the end. `at` never passes the end of `data`.
+priv fn next(data: [u8], mut at: u64, depth: u64) -> Option<Item> fails { Bad } {
+    if at >= data.len() { return .None }
+    let (number, wire) = read_key(data, mut at)?
+    if wire == GROUP_END { fail bad("unexpected end of a group") }
+    .Some(read_item(data, mut at, number, wire, depth)?)
+}
+
+priv fn read_key(data: [u8], mut at: u64) -> (u32, u8) fails { Bad } {
+    let key = read_varint(data, mut at)?
+    if key > 0xffff_ffff || key < 8 { fail bad("invalid field number") }
+    ((key >> 3).to_u32(), (key & 7).to_u8())
+}
+
+priv fn read_item(data: [u8], mut at: u64, number: u32, wire: u8, depth: u64) -> Item fails { Bad } {
+    let value: u64 = 0
+    if wire == VARINT { value = read_varint(data, mut at)? }
+    else if wire == FIXED64 { value = read_fixed(data, mut at, 8)? }
+    else if wire == FIXED32 { value = read_fixed(data, mut at, 4)? }
+    else if wire == BYTES {
+        let n = read_size(data, mut at)?
+        value = pack(at, at + n)
+        at += n
+    } else if wire == GROUP {
+        if depth >= MAX_DEPTH { fail bad("the message is nested too deeply") }
+        let from = at
+        while true {
+            let to = at
+            let (inner, kind) = read_key(data, mut at)?
+            if kind == GROUP_END {
+                if inner != number { fail bad("unexpected end of a group") }
+                value = pack(from, to)
+                break
+            }
+            let _ = read_item(data, mut at, inner, kind, depth + 1)?
+        }
+    } else { fail bad("invalid wire type $wire") }
+    Item { number, wire, value }
+}
+
+@overflow(wrap)
+priv fn push_varint(mut out: std.bytes.Bytes, v: u64) {
+    let rest = v
+    while rest >= 128 {
+        out.push_byte((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, number: u32, wire: u8) { push_varint(mut out, number.to_u64() << 3 | wire.to_u64()) }
+
+priv fn push_field(mut out: std.bytes.Bytes, number: u32, data: [u8]) {
+    push_key(mut out, number, BYTES)
+    push_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+/// Leaves one byte for a length and returns its place for `close`.
+priv fn open(mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(0)
+    out.len()
+}
+
+/// Writes the length of everything after `from`, moving it if the length needs more than a byte.
+priv fn close(mut out: std.bytes.Bytes, from: u64) {
+    let size = out.len() - from
+    let extra: u64 = 0
+    let rest = size >> 7
+    while rest > 0 { extra += 1; rest = rest >> 7 }
+    if extra > 0 {
+        out.resize(out.len() + extra, 0)
+        out.copy_within(from + extra, from, size)
+    }
+    let v = size
+    for i in 0..extra {
+        out.set(from - 1 + i, (v & 127).to_u8() | 128)
+        v = v >> 7
+    }
+    out.set(from - 1 + extra, v.to_u8())
+}
+
+/// Puts the gRPC header in front of a message.
+pub fn frame(message: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 5)
+    out.push_byte(0)
+    out.push_u32_be(message.len().to_u32())
+    out.push_bytes(message)
+    out.into_vec()
+}
+
+/// The range of the message at `at`, which moves past it.
+priv fn framed(body: [u8], mut at: u64) -> (u64, u64) fails { Bad } {
+    if body.len() - at < 5 { fail bad("the gRPC response is cut off") }
+    if body[at] == 1 { fail bad("the gRPC response is compressed, which is not supported") }
+    if body[at] != 0 { fail bad("the response is not gRPC") }
+    let n: u64 = 0
+    for i in 1..5u64 { n = n << 8 | body[at + i].to_u64() }
+    let from = at + 5
+    if n > body.len() - from { fail bad("the gRPC response is cut off") }
+    at = from + n
+    (from, at)
+}
+
+/// Every message of a response body.
+pub fn unframe(body: [u8]) -> Vec<Vec<u8>> fails { Bad } {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < body.len() {
+        let (from, to) = framed(body, mut at)?
+        out.push(body[from..to].to_vec())
+    }
+    out
+}
+
+/// The only message of a unary response, without a copy.
+pub fn unframe_one(body: [u8]) -> [u8] from { body } fails { Bad } {
+    if body.len() < 5 { fail bad("Empty response") }
+    let at: u64 = 0
+    let (from, to) = framed(body, mut at)?
+    if at != body.len() { fail bad("the gRPC response has more than one message") }
+    body[from..to]
+}
+
+/// What follows the gRPC header, whatever length that gives. Tailcall reads
+/// replies this way, and its tests have replies with a wrong length.
+pub fn unframe_loose(body: [u8]) -> [u8] from { body } fails { Bad } {
+    if body.len() < 5 { fail bad("Empty response") }
+    body[5..body.len()]
+}
+
+priv fn reflect(number: u32, text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, number, text)
+    out.into_vec()
+}
+
+/// Asks a reflection service for the file that declares a symbol.
+pub fn reflect_symbol(symbol: str) -> Vec<u8> { reflect(4, symbol) }
+
+pub fn reflect_file(name: str) -> Vec<u8> { reflect(3, name) }
+
+/// Asks for the names of all services.
+pub fn reflect_list() -> Vec<u8> { reflect(7, "") }
+
+/// The contents of every `inner` in every `outer` of a reply.
+priv fn reflect_parts(bytes: [u8], outer: u32, inner: u32) -> Vec<Vec<u8>> fails { Bad } {
+    if bytes.len() > MAX_INPUT { fail bad("the reflection reply is too big") }
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while next(bytes, mut at, 0)? is .Some(x) {
+        if x.wire != BYTES { continue }
+        let data = part(bytes, x.value)
+        if x.number == 7 { fail bad("the reflection service replied: ${error_text(data)?}") }
+        if x.number != outer { continue }
+        let k: u64 = 0
+        while next(data, mut k, 0)? is .Some(y) {
+            if y.number == inner && y.wire == BYTES { out.push(part(data, y.value).to_vec()) }
+        }
+    }
+    out
+}
+
+priv fn error_text(data: [u8]) -> str fails { Bad } {
+    let code: u64 = 0
+    let text = ""
+    let at: u64 = 0
+    while next(data, mut at, 0)? is .Some(x) {
+        if x.number == 1 && x.wire == VARINT { code = x.value }
+        if x.number == 2 && x.wire == BYTES { text = std.text.from_utf8_lossy(part(data, x.value)) }
+    }
+    "$text (code ${code.to_i32()})"
+}
+
+/// The serialized files of a reply to `reflect_symbol` or `reflect_file`.
+pub fn reflect_reply(bytes: [u8]) -> Vec<Vec<u8>> fails { Bad } {
+    let files = reflect_parts(bytes, 4, 1)?
+    if files.is_empty() { fail bad("Expected fileDescriptorResponse but found none") }
+    files
+}
+
+/// The names in a reply to `reflect_list`.
+pub fn reflect_services(bytes: [u8]) -> Vec<str> fails { Bad } {
+    let out: Vec<str> = []
+    for s in reflect_parts(bytes, 6, 1)? {
+        let at: u64 = 0
+        while next(s, mut at, 0)? is .Some(x) {
+            if x.number == 1 && x.wire == BYTES { out.push(std.text.from_utf8_lossy(part(s, x.value))) }
+        }
+    }
+    out
+}
