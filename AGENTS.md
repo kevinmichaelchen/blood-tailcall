@@ -10,4 +10,4 @@ A GraphQL server in Blood 0.0.28 that runs Tailcall configurations. An experimen
 - After a change in `server` run `tests/hostile.py`, `tests/leak.py`, `tests/sharing.ts` and `tests/tracing.ts`. After a change in `schema` or `engine` run the conformance scripts. README.md has the commands.
 - Do not claim a speed gain without `bench/run.py` on a quiet machine.
 - Work may only be shared between clients when everything an upstream can see is in the key (`push_part`). Trace ids are the one exception.
-- Nothing is pushed or published without asking Kevin.
+- Pushing finished, tested work to `main` is fine. Ask Kevin before making the repository public or publishing a package.
