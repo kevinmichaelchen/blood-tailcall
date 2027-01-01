@@ -11,6 +11,8 @@ import { type Answer, type Mock, ask, freePort, gist, mockServer, pool, sorted, 
 
 const args = process.argv.slice(2); const verbose = args.includes("-v");
 const [ours, tailcall, source, ...only] = args.filter((a) => a !== "-v");
+/** FORMAT=yml or FORMAT=json gives both servers the settings of a case in such a file. */
+const format = process.env.FORMAT;
 const dir = join(source!, "tests/execution"), snaps = join(source!, "tests/core/snapshots");
 
 const literal = (v: any, key = ""): string =>
@@ -82,8 +84,14 @@ async function run(file: string): Promise<Row[]> {
       const port = await freePort();
       const files: Record<string, string> = {};
       for (const b of blocks) if (b.tag === "file") files[b.name] = b.text;
-      schemas.forEach((b, k) => { files[`main${k}.graphql`] = k === 0 ? configure(b.text, mine, port, mock.port) : b.text; });
-      servers.push(await start(exe, files, schemas.map((_, k) => `main${k}.graphql`), i === 0 && mocks.some((m) => m.url.startsWith("https:")) ? { ...env, SSL_CERT_FILE: trusted() } : env, port));
+      schemas.forEach((b, k) => { files[`main${k}.graphql`] = k === 0 ? configure(b.text, format ? undefined : mine, port, mock.port) : b.text; });
+      const names = schemas.map((_, k) => `main${k}.graphql`);
+      if (format && mine) {
+        const all = { ...mine, server: { ...mine.server, port, hostname: "127.0.0.1" }, upstream: { ...mine.upstream, proxy: { url: `http://127.0.0.1:${mock.port}` } } }; delete all.server.version;
+        files[`config.${format}`] = format === "json" ? JSON.stringify(all) : (Bun as any).YAML.stringify(all, null, 2);
+        names.unshift(`config.${format}`);
+      }
+      servers.push(await start(exe, files, names, i === 0 && mocks.some((m) => m.url.startsWith("https:")) ? { ...env, SSL_CERT_FILE: trusted() } : env, port));
     }
     const [a, b] = servers;
     const why = (s: string) => s.split("\n").filter((l) => l.includes("•") || l.includes("ERROR")).slice(0, 4).map((l) => l.trim()).join(" | ");

@@ -1,1 +1,1 @@
-Package { name: "schema", version: "0.1.0", src: ".", caps: [], test_caps: [.Env, .Fs, .Stdio, .Net, .Process, .Clock, .Random], deps: [Dep { name: "gql" }, Dep { name: "tape" }, Dep { name: "rpc" }] }
+Package { name: "schema", version: "0.1.0", src: ".", caps: [], test_caps: [.Env, .Fs, .Stdio, .Net, .Process, .Clock, .Random], deps: [Dep { name: "gql" }, Dep { name: "tape" }, Dep { name: "rpc" }, Dep { name: "yaml", source: .Blood }] }

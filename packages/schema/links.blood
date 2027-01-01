@@ -34,7 +34,7 @@ fn Loader.read_link(mut l: Loader, d: gql.Directive) -> Option<Link> {
 pub fn links(f: File) -> Vec<Link> {
     let out: Vec<Link> = []
     if !(f.kind is .Config) { return out }
-    let sdl = try { gql.parse_sdl(f.text)? } catch { _ => return out }
+    let sdl = try { read_config(f)? } catch { _ => return out }
     let l = Loader { type_at: Map.new(), def_at: Map.new(), protos: rpc.load([]) catch { _ => return out } }
     for s in sdl.schemas { for d in s.directives { if d.name == "link" { if l.read_link(d) is .Some(x) { out.push(x) } } } }
     out

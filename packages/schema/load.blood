@@ -87,7 +87,7 @@ pub fn load(files: Vec<File>) -> Schema needs { std.sys.Env } fails { Invalid } 
     for f in files {
         if !(f.kind is .Config) { continue }
         try {
-            let sdl = gql.parse_sdl(f.text)?
+            let sdl = read_config(f)?
             let gql.Sdl { schemas: s, types: t } = move sdl
             for x in move s { schemas.push(x) }
             for x in move t { defs.push(x) }

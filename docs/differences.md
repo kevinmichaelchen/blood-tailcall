@@ -75,6 +75,11 @@ These stop the start with an error that names the option:
 - The export to Apollo Studio, and Prometheus in its protobuf format
 - Serving HTTPS or HTTP/2 to clients
 
+These do not exist here:
+
+- `tailcall gen`, which makes a configuration from existing APIs, and `tailcall init`
+- The versions of Tailcall for AWS Lambda and Cloudflare Workers
+
 These are quiet:
 
 - Options that only tune Tailcall have no effect: `enableJIT`, `pipelineFlush`, `tcpKeepAlive`, `keepAliveInterval`, `keepAliveTimeout`, `keepAliveWhileIdle`, and the length of `batch.delay`.
@@ -83,6 +88,9 @@ These are quiet:
 An output `type` used as an argument type is refused, as the specification asks. 1.6.14 accepts it.
 
 ## Several configuration files
+
+An unknown option in a YAML or JSON file is an error, also at the top level. A name that appears twice is an error too.
+
 
 1.6.14 uses the `port` of the **first** file only. With `server.graphql` last, it listens on 8000 whatever that file says. We use the port wherever it is set.
 

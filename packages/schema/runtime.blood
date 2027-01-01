@@ -1,0 +1,103 @@
+/// Settings as YAML or JSON: `server`, `upstream`, `telemetry` and `links`. They mean the same as the
+/// directives on `schema` with these names, so they are turned into those and checked by the same code.
+namespace schema
+
+/// The values of a file, each alias counted as often as it is used.
+priv const MAX_VALUES: u64 = 100_000
+priv const MAX_DEPTH: u64 = 64
+
+/// Reads a configuration in the format that its name ends with. Without a known ending it is GraphQL.
+fn read_config(f: File) -> gql.Sdl fails { gql.Bad } {
+    if is_settings(f.name) { settings(f.text)? } else { gql.parse_sdl(f.text)? }
+}
+
+priv fn is_settings(name: str) -> bool {
+    let end = name.len()
+    // An address can have a query.
+    if name.contains("://") { for i in 0..name.len() { if name.byte(i) == '?' || name.byte(i) == '#' { end = i; break } } }
+    let low = std.text.ascii_lower_str(name[0..end].clone())
+    low.ends_with(".yml") || low.ends_with(".yaml") || low.ends_with(".json")
+}
+
+priv fn bad(msg: str) -> gql.Bad { gql.Bad { msg: msg.clone(), pos: gql.Pos { line: 1, col: 1 } } }
+
+priv fn settings(text: str) -> gql.Sdl fails { gql.Bad } {
+    // JSON is YAML too.
+    let d = yaml.parse_with(text, yaml.Options { max_depth: MAX_DEPTH, max_nodes: MAX_VALUES, allow_duplicate_keys: false }) catch {
+        yaml.Error { msg, line, col, .. } => fail gql.Bad { msg, pos: gql.Pos { line: std.num.min(line, std.u32.MAX.to_u64()).to_u32(), col: std.num.min(col, std.u32.MAX.to_u64()).to_u32() } }
+    }
+    let pos = gql.Pos { line: 1, col: 1 }
+    let directives: Vec<gql.Directive> = []
+    let root: gql.Value = .Null
+    if d.root_id() is .Some(at) { let left = MAX_VALUES; root = value_of(d, at, MAX_DEPTH, mut left)? }
+    match root {
+        // Only comments.
+        .Null => (),
+        .Object(fields) => for f in fields {
+            match f.name {
+                "server" | "upstream" | "telemetry" => match f.value {
+                    .Null => (),
+                    .Object(_) => directives.push(directive(f.name, f.value)),
+                    _ => fail bad("${f.name} must be an object"),
+                },
+                "links" => match f.value {
+                    .Null => (),
+                    .List(items) => for x in items { if x is .Object(_) { directives.push(directive("link", x)) } else { fail bad("links must be a list of objects") } },
+                    _ => fail bad("links must be a list of objects"),
+                },
+                _ => fail bad("unknown option '${f.name}'. A YAML or JSON file has server, upstream, telemetry and links. Types belong in a GraphQL file"),
+            }
+        },
+        _ => fail bad("expected an object with server, upstream, telemetry or links"),
+    }
+    gql.Sdl { schemas: [gql.SchemaDef { directives, roots: [], pos }], types: [] }
+}
+
+priv fn directive(name: str, v: gql.Value) -> gql.Directive {
+    let pos = gql.Pos { line: 1, col: 1 }
+    let args: Vec<gql.Arg> = []
+    for f in object(v) {
+        if f.value is .Null { continue }
+        // The one option that is spelled another way here.
+        let option = if name == "link" && f.name == "proto_paths" { "protoPaths" } else { f.name.clone() }
+        args.push(gql.Arg { name: option, value: f.value.clone(), pos })
+    }
+    gql.Directive { name: name.clone(), args, pos }
+}
+
+priv fn value_of(d: yaml.Doc, from: yaml.NodeId, depth: u64, mut left: u64) -> gql.Value fails { gql.Bad } {
+    if depth == 0 || left == 0 { fail bad("the file is nested too deeply or too large") }
+    left -= 1
+    let at = from
+    if d.kind(at) is .Alias { let .Some(to) = d.resolve(at) else { fail bad("an alias has no anchor") }; at = to }
+    match d.kind(at) {
+        .Map => {
+            let fields: Vec<gql.ObjField> = []
+            let next = d.first_child(at)
+            while next is .Some(key) {
+                let .Some(name) = d.as_str(key) else { fail bad("a key must be text") }
+                let .Some(v) = d.next_child(at, key) else { break }
+                fields.push(gql.ObjField { name, value: value_of(d, v, depth - 1, mut left)? })
+                next = d.next_child(at, v)
+            }
+            .Object { fields }
+        }
+        .Seq => {
+            let items: Vec<gql.Value> = []
+            let next = d.first_child(at)
+            while next is .Some(x) { items.push(value_of(d, x, depth - 1, mut left)?); next = d.next_child(at, x) }
+            .List { items }
+        }
+        _ => {
+            let text = d.as_str(at) ?? ""
+            if d.scalar_style(at) is .Plain {
+                if d.is_null(at) { return .Null }
+                if d.as_bool(at) is .Some(v) { return .Bool { v } }
+                if d.as_u64(at) is .Some(n) { return .Int { text: "$n" } }
+                if d.as_i64(at) is .Some(n) { return .Int { text: "$n" } }
+                if d.as_f64(at) is .Some(_) { return .Float { text } }
+            }
+            .Str { text }
+        }
+    }
+}

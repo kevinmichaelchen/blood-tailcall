@@ -82,3 +82,50 @@ test "types split over files are joined" {
         assert s.types[s.query.to_u64()].fields.len() == 2
     }
 }
+
+test "settings in YAML and JSON" {
+    provide { std.sys.Host } {
+        let sdl = File { name: "a.graphql", text: "type Query { a: Int @expr(body: 1) }" }
+        let yml = """
+# A comment
+server: &s
+  port: 8123
+  hostname: "0.0.0.0"
+  version: HTTP1
+  headers: { custom: [{ key: a, value: 5 }] }
+  vars:
+    - key: x
+      value: "true"
+upstream:
+  httpCache: 42
+  allowedHeaders: [X-One, x-two]
+telemetry:
+links:
+  - src: ./b.graphql
+  - { type: Protobuf, src: c.proto, proto_paths: [d] }
+"""
+        let f = File { name: "http://h/c.YML?v=1", text: yml }
+        let found = links(f)
+        assert found.len() == 2 && found[0].src == "./b.graphql" && found[1].kind is .Protobuf && found[1].proto_paths == ["d"]
+        let s = load([f, sdl.clone()])?
+        assert s.server.port == 8123 && s.server.hostname == "0.0.0.0" && s.server.headers[0].value == "5" && s.server.vars[0].value == "true"
+        assert s.upstream.http_cache == 42 && s.upstream.allowed_headers == ["x-one", "x-two"]
+        let j = load([File { name: "c.json", text: "{\"server\":{\"port\":9000,\"workers\":null}}" }, sdl.clone()])?
+        assert j.server.port == 9000
+        let cases: Vec<(str, str)> = [
+            ("server:\n  prot: 1", "unknown option 'prot'"), ("schema: {}", "unknown option 'schema'"), ("server:\n  port: a", "must be a whole number"),
+            ("- a", "expected an object"), ("links: {}", "must be a list"), ("server: 1", "must be an object"), ("server:\n  port: 1\n  port: 2", "c.yml:3:"),
+            ("server: {", "c.yml:"), ("a: 1\n---\nb: 2", "c.yml:"), ("server: *x", "c.yml:"), ("upstream:\n  verifySSL: false", "SSL_CERT_FILE"),
+            ("server: &a { x: *a }", "c.yml:"),
+        ]
+        for (text, want) in cases {
+            let got = try { let _ = load([File { name: "c.yml", text: text.clone() }, sdl.clone()])?; "" } catch { Invalid { faults } => faults[0].line() }
+            if !got.contains(want) { assert got == want }
+        }
+        // Each level doubles the one before.
+        let bomb = "a0: &a0 [1, 1]\n"
+        for i in 1u64..40 { bomb.push("a$i: &a$i [*a${i - 1}, *a${i - 1}]\n") }
+        let got = try { let _ = load([File { name: "c.yml", text: bomb }, sdl.clone()])?; "" } catch { Invalid { faults } => faults[0].line() }
+        assert got.contains("too deeply or too large")
+    }
+}

@@ -132,7 +132,7 @@ fn Loader.read_server(mut l: Loader, d: gql.Directive) {
                     _ => l.fault("unknown option 'routes.${f.name}'"),
                 }
             },
-            "version" => if !(a.value == gql.Value.Enum { name: "HTTP1" }) { l.fault("version: only HTTP1 is supported") },
+            "version" => if l.word(a) != "HTTP1" { l.fault("version: only HTTP1 is supported") },
             "batchRequests" => l.server.batch_requests = l.bool(a),
             "enableFederation" => l.server.federation = l.bool(a),
             "apolloTracing" => l.server.tracing = l.bool(a),
