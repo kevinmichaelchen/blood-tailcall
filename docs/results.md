@@ -67,7 +67,7 @@ The last four: a default value that misses a required field, two cases of text t
 
 Of the cases that got no request: 90 use features we do not have yet, 52 have no request, 14 are skipped by Tailcall. 59 invalid configurations are refused by us too, 3 are accepted. We refuse 9 that Tailcall accepts: 7 use an output type as input, and 2 use forms of `batchKey` that we do not have yet.
 
-**The temporal-saga-grpc configuration.** `tests/conformance/config.ts` sends 22 requests to both servers, with mock upstreams, and compares answers and upstream calls. 19 are the same. In the other three we make one call instead of two for the same address, encode a `/` in an ID, and refuse an unknown field. It was not run against the real services.
+**The temporal-saga-grpc configuration.** `tests/conformance/config.ts` sends 22 requests to both servers, with mock upstreams, and compares answers and upstream calls. 19 are the same. In the other three we make one call instead of two for the same address, encode a `/` in an ID, and refuse an unknown field. That comparison did not use the real services. A later run of commit `9d22dcf` did, with Temporal, the Collector and Jaeger: one mutation gave one connected trace of 18 spans ([#159](https://github.com/kevinmichaelchen/temporal-saga-grpc/pull/159)). A browser as the client is untested.
 
 ## Hostile input
 

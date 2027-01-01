@@ -61,3 +61,5 @@ An output `type` used as an argument type is refused, as the specification asks.
 ## Several configuration files
 
 1.6.14 uses the `port` of the **first** file only. With `server.graphql` last, it listens on 8000 whatever that file says. We use the port wherever it is set.
+
+It also ignored `@telemetry`, without a word, when that was in the last of several files, and used it in the first. We use it in either place. Seen while connecting temporal-saga-grpc ([#159](https://github.com/kevinmichaelchen/temporal-saga-grpc/pull/159)).
