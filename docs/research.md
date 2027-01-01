@@ -12,9 +12,9 @@ Tailcall compiled `.graphql` files into a server. Directives said where each fie
 | N+1 | `batchKey` to merge many IDs into one request, `dedupe` to share requests in flight | First scope |
 | Tooling | `check`, which validates the config and counts N+1 problems | First scope |
 | Constants | `@expr` | First scope, because their benchmark uses it |
-| Other sources | `@grpc`, `@graphQL`, `@call`, `@js` | Later |
-| Schema editing | `@modify`, `@omit`, `@addField`, `@link`, `@alias`, `@discriminate` | Later |
-| Operations | `@cache`, `httpCache`, `@protected` and JWT or basic auth, `@telemetry`, CORS, Apollo tracing | Later |
+| Other sources | `@grpc`, `@graphQL`, `@call`, `@js` | Second step, done |
+| Schema editing | `@modify`, `@omit`, `@addField`, `@link`, `@alias`, `@discriminate` | Second step, done |
+| Operations | `@cache`, `httpCache`, `@protected` and JWT or basic auth, `@telemetry`, CORS, Apollo tracing | Second step, done |
 
 Tailcall's "JIT" is a query planner, not machine code. It turns a query into a tree of fields, runs the upstream calls, then builds the response in one pass.
 
@@ -41,13 +41,13 @@ The fork at `9bany/tailcall` (commit `0e04586`, 30 December 2024) is the newer o
 | Connection reuse | Yes, in `http.Client.Reactor` |
 | Concurrency | OS threads through `std.tasks`, and non-blocking sockets through `std.sys.Poll` (kqueue, epoll). No async functions |
 | JSON | `std.json`, including a fast flat document |
-| HTTP/2, protobuf, gRPC | `http`, `proto` and `grpc` packages exist. Not tested here |
-| TLS | TLS 1.3 exists but is unaudited |
+| HTTP/2, protobuf, gRPC | `http` and `grpc` packages, both used. Messages are handled in `rpc`, because `proto` needs types at compile time |
+| TLS | TLS 1.3, in Blood (unaudited) or through AWS-LC, which is used here |
 | GraphQL | **Nothing.** The parser, validator and executor have to be written |
 
 ## What gets in the way
 
 - There are no async functions, so one thread per waiting query would be the easy design, and a slow one. The alternative is an explicit event loop.
 - A trap (out-of-bounds index, integer overflow) ends the whole process. Code that handles outside data must never trap.
-- `https://` upstreams would rest on unaudited TLS. They are refused for now.
+- There is no TLS 1.2, so some `https://` servers cannot be reached.
 - The language changes without backward compatibility. The toolchain version is pinned.

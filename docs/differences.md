@@ -13,6 +13,10 @@ Found by sending the same requests to both servers. See [results.md](results.md)
 | Upstream sends `"5"` for `Int`, `7` for `ID` or `String` | Passed on as it is | `5` and `"7"`, or a field error if it does not fit |
 | Body is not valid JSON | Status 200 | Status 400 |
 | Introspection lists | Sorted by name | In the order of the configuration |
+| Enum value with `@alias` | The alias is returned | The name in the schema is returned |
+| `ID` argument sent to another GraphQL server | `4`, as it was written | `"4"` |
+| Argument with a default, used through `@call` or a nested field | Can fail as missing | The default is used |
+| `@protected` field without a login | All of `data` is null | Only that field is null |
 
 A client that relied on an `ID` arriving as a number will notice the change.
 
@@ -24,6 +28,10 @@ A client that relied on an `ID` arriving as a number will notice the change.
 | Upstream connection fails | The error shows the upstream URL | The error does not |
 | A string such as `"5"` in an `@expr` template | Becomes the number `5`, or any other JSON it spells | Stays text. So `body: "{\"x\": {{.args.x}}}"` gives a string here, use `body: {x: "{{.args.x}}"}` |
 | Upstream redirects | Followed | Field error |
+| TLS 1.2 upstreams, `verifySSL: false` | Allowed | Refused. The TLS library only has 1.3. Use `SSL_CERT_FILE` to trust your own certificate |
+| The host of an address comes from an argument | Allowed | Refused at the start |
+| `.htpasswd` with a bcrypt cost over 12 | Allowed | Refused, because the check runs in the event loop and would hold up other clients |
+| RSA keys that are too small, shared secrets under 32 bytes | Not tested | Refused at the start |
 
 ## Fewer upstream calls
 
@@ -31,30 +39,46 @@ A client that relied on an `ID` arriving as a number will notice the change.
 - Tailcall merges the `batchKey` calls of different clients into one. We merge within one query only, so a busy batched endpoint gets **more** calls from us (2 per query, against about 0.25).
 - Batch items with a null key get null and are not asked for. Tailcall sends an empty `id=`.
 
-## Tracing
+## gRPC
+
+- 64-bit integers are strings in JSON, as the protobuf JSON format asks.
+- Every proto3 scalar is written, also when it has its default. Maps are sorted by key.
+- A nullable gRPC field behind a non-null GraphQL field is accepted. Tailcall refuses the configuration, we report a field error if the value is really missing.
+- An import that is not found is fine if the file was loaded under another name.
+- Messages over 64 MiB and files with `features = {..}` written as one block are refused.
+
+## Scripts
+
+Scripts run in [BloodJS](https://github.com/bona-sh/bloodjs), an interpreter written in Blood, with one copy for each event loop.
+
+- One call may take 1 second (`script.timeout`), 20 million steps and 32 MB. Then the field fails, and the server goes on.
+- Only `function f(..)` and `var f` can be called from the configuration, not `const f`. A name that does not exist stops the start.
+- Callbacks of promises never run. There is no `eval`, `performance`, `queueMicrotask` or `SharedArrayBuffer`, and `Date` is in UTC.
+- `onRequest` sees a batch as one request. Tailcall runs it before the batch is made.
+
+## Connections
+
+- HTTP/2 connections carry one request at a time. Many calls at once need as many connections.
+- Clients reach this server with plain HTTP/1.1 only. Put a proxy in front for HTTPS.
+- The reply has no `cache-control` if one of the upstream replies had none.
+
+## Telemetry
 
 - `traceparent`, `tracestate` and `baggage` are always passed on. Tailcall 1.6.14 sends `traceparent` only with `@telemetry`, and never `baggage`.
-- `@telemetry` exports traces over OTLP/HTTP, not gRPC, and no metrics or logs. Port 4317 is refused. See [telemetry.md](telemetry.md).
+- OTLP goes over HTTP, not gRPC. Port 4317 is refused. See [telemetry.md](telemetry.md).
 
-## Not supported yet
+## Not supported
 
-These stop the start with an error that names the directive or option:
+These stop the start with an error that names the option:
 
-- `@grpc`, `@graphQL`, `@call`, `@js`, `@link`, `@modify`, `@omit`, `@addField`, `@cache`, `@protected`, and the other directives under "Later" in [research.md](research.md)
-- Interfaces and unions
-- `https://` upstreams
-- `batchKey` on requests with a body, or with more than one query parameter per key
+- `showcase` and `responseValidation`
+- The export to Apollo Studio, and Prometheus in its protobuf format
+- Serving HTTPS or HTTP/2 to clients
 
-These give a warning at the start:
+These are quiet:
 
-- `httpCache`: replies are not cached.
-- `Email`, `PhoneNumber`, `Date`, `Int8` to `UInt128` and similar: Tailcall checks what is inside, we pass it on.
-
-These are quiet, and are gaps:
-
-- Options that only tune Tailcall have no effect: `enableJIT`, `pipelineFlush`, `verifySSL`, `tcpKeepAlive`, `keepAliveInterval`, `keepAliveTimeout`, `keepAliveWhileIdle`, and the length of `batch.delay`.
-- Default values in the configuration that miss a required field are not reported.
-- Redefining a built-in scalar, `query:` with one object instead of a list, and `@expr` bodies that miss a required field are accepted. Tailcall refuses them.
+- Options that only tune Tailcall have no effect: `enableJIT`, `pipelineFlush`, `tcpKeepAlive`, `keepAliveInterval`, `keepAliveTimeout`, `keepAliveWhileIdle`, and the length of `batch.delay`.
+- Some configurations that Tailcall refuses are accepted: redefining a built-in scalar, `query:` with one object instead of a list, templates that name an unknown member, and `@expr` bodies that miss a required field.
 
 An output `type` used as an argument type is refused, as the specification asks. 1.6.14 accepts it.
 

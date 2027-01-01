@@ -8,29 +8,34 @@ Measured on 31 December 2026: Apple M1 Pro (10 cores, 16 GB), Blood 0.0.28, Tail
 
 | Case | Server | Requests/s (range) | p50 / p99 / p99.9 ms | CPU per request | Upstream calls per request | Memory |
 |---|---|---|---|---|---|---|
-| N+1 (their benchmark) | **ours** | **50,377** (48,821–52,874) | 1.93 / 2.66 / 9.11 | 46 µs | 0.11 | 25 MB |
-| | Tailcall | 43,944 (41,006–44,450) | 2.24 / 3.30 / 11.86 | 71 µs | 0.11 | 63 MB |
-| N+1, 300 different queries | **ours** | **45,710** (45,136–47,170) | 2.18 / 3.37 / 4.43 | 93 µs | 0.25 | 55 MB |
-| | Tailcall | 9,812 (8,997–9,975) | 10.31 / 17.60 / 20.27 | 839 µs | 0.34 | 173 MB |
-| N+1 with `batchKey` | **ours** | **17,393** (16,613–18,831) | 5.69 / 9.09 / 24.96 | 163 µs | 2.00 | 35 MB |
-| | Tailcall | 2,453 (2,378–2,615) | 39.87 / 63.81 / 71.87 | 2,036 µs | 0.24 | 356 MB |
-| N+1 without `dedupe`, 1 connection | **ours** | **2,940** (2,902–3,113) | 0.33 / 0.54 / 0.72 | 205 µs | 11 | 7 MB |
-| | Tailcall | 481 (439–495) | 2.01 / 3.27 / 8.72 | 4,938 µs | 101 | 74 MB |
-| `posts` | ours | 67,471 (67,049–68,178) | 1.47 / 2.21 / 3.19 | 32 µs | 0.01 | 57 MB |
-| | Tailcall | 68,184 (67,905–68,713) | 1.45 / 2.34 / 3.46 | 50 µs | 0.01 | 176 MB |
-| `greet` (constant) | ours | 80,970 (80,364–81,298) | 1.21 / 1.46 / 2.44 | 23 µs | 0 | 57 MB |
-| | **Tailcall** | **85,254** (84,191–85,569) | 1.16 / 1.39 / 2.29 | 30 µs | 0 | 176 MB |
+| N+1 (their benchmark) | **ours** | **51,461** (47,407–53,550) | 1.93 / 2.47 / 3.56 | 45 µs | 0.11 | 29 MB |
+| | Tailcall | 43,163 (42,763–44,726) | 2.31 / 3.23 / 4.20 | 70 µs | 0.11 | 65 MB |
+| N+1, 300 different queries | **ours** | **44,754** (44,235–45,515) | 2.22 / 3.56 / 4.28 | 102 µs | 0.25 | 73 MB |
+| | Tailcall | 9,792 (9,639–9,926) | 10.30 / 17.40 / 19.96 | 851 µs | 0.34 | 169 MB |
+| N+1 with `batchKey` | **ours** | **16,231** (16,039–17,017) | 5.96 / 12.52 / 25.53 | 177 µs | 2.00 | 41 MB |
+| | Tailcall | 2,432 (2,287–2,472) | 40.36 / 63.38 / 70.06 | 2,050 µs | 0.24 | 366 MB |
+| N+1 without `dedupe`, 1 connection | **ours** | **2,830** (2,811–2,854) | 0.34 / 0.57 / 0.72 | 223 µs | 11 | 9 MB |
+| | Tailcall | 479 (461–484) | 2.04 / 2.68 / 4.34 | 5,140 µs | 101 | 76 MB |
+| `posts` | ours | 66,021 (65,333–66,720) | 1.51 / 2.25 / 3.13 | 34 µs | 0.01 | 75 MB |
+| | Tailcall | 66,991 (66,564–67,384) | 1.47 / 2.34 / 3.30 | 51 µs | 0.01 | 169 MB |
+| `greet` (constant) | ours | 78,232 (76,126–78,527) | 1.26 / 1.51 / 2.55 | 25 µs | 0 | 75 MB |
+| | **Tailcall** | **82,178** (80,678–83,338) | 1.20 / 1.46 / 2.43 | 31 µs | 0 | 169 MB |
 
 How to read this:
 
-- **We win on N+1**: by 15% in Tailcall's own benchmark, and by 4.7 times when the queries are not all the same.
-- **`posts` is a tie and `greet` is 5% behind.** The load generator, the mock and the server share ten cores, and the generator is probably the limit there. We use less CPU per request in both.
+- **We win on N+1**: by 19% in Tailcall's own benchmark, and by 4.6 times when the queries are not all the same.
+- **`posts` is a tie (1% behind) and `greet` is 5% behind.** The load generator, the mock and the server share ten cores, and the generator is probably the limit there. We use less CPU per request in both.
 - **The goal in the plan was to beat Tailcall on `posts`. In requests per second that is not met**, only in CPU and memory.
 - "Without `dedupe`" is not equal work: we merge equal calls inside one query, and Tailcall does not. With 100 connections Tailcall ran out of local ports and stalled, so that case uses one.
 - With `batchKey` Tailcall merges calls of different clients and we do not, so we put more load on the upstream.
-- p99.9 moves a lot between runs: for N+1 an earlier run had 10.3 ms for us and 4.6 ms for Tailcall. It supports no conclusion.
+- p99.9 moves a lot between runs: for N+1 three runs had 10.3, 9.1 and 3.6 ms for us. It supports no conclusion.
+- All of this is plain HTTP/1.1 and JSON. **HTTPS, HTTP/2, gRPC and scripts were not measured.**
 - Memory is at the end of each case and includes the cases before it with the same configuration.
 - One machine, a local network and a small mock. Real upstream latency would hide most of these differences.
+
+### Cost of the later features
+
+gRPC, GraphQL upstreams, HTTPS, scripts and the rest made the binary grow from 1.1 MB to 11.7 MB, mostly BloodJS (about 6 MB) and AWS-LC (about 3 MB). Tailcall's has 18 MB. Against the last build without them, in both orders and with three rounds each, N+1 without `dedupe` is 3 to 4% slower. The other cases are between 1% slower and 3% faster, which this method cannot tell from no change. Memory is up to 15 MB higher.
 
 ### Cost of tracing
 
@@ -51,38 +56,42 @@ Measured the same way on 31 December 2026, one build against another of this ser
 
 ## Correctness
 
-**Tailcall's own tests.** `tests/conformance/execution.ts` runs the 296 cases of the fork at `9bany/tailcall` against both servers. 162 requests reached both:
+**Tailcall's own tests.** `tests/conformance/execution.ts` runs the 296 cases of the fork at `9bany/tailcall` against both servers.
 
-| Result | Requests |
+| Requests | Result |
 |---|---|
-| Same data, and errors in the same cases | 86 |
-| Same values, other scalar kinds (`"7"` instead of `7`) | 27 |
-| Contents of a predefined scalar that we do not check | 21 |
-| Both report an error, and we keep the other fields | 11 |
-| We refuse a query that is not valid | 11 |
-| Introspection in another order | 2 |
-| Other, each one looked at | 4 |
+| 232 | Same data, and errors in the same cases |
+| 45 | Same values, other scalar kinds (`"7"` instead of `7`) |
+| 30 | Both report an error, and we keep the other fields |
+| 18 | We refuse a query that is not valid |
+| 15 | Like the test or like 1.6.14, which disagree with each other |
+| 4 | Contents of a predefined scalar that we do not check |
+| 3 | Introspection in another order |
+| 6 | Different, each one looked at |
 
-The last four: a default value that misses a required field, two cases of text turned into numbers, and a batch with a null key.
+The last six: a mock that only accepts Tailcall's exact text of a query, an enum alias, a default for an argument that Tailcall misses (twice), text that Tailcall turns into numbers, and a batch with a null key. All are in [differences.md](differences.md).
 
-Of the cases that got no request: 90 use features we do not have yet, 52 have no request, 14 are skipped by Tailcall. 59 invalid configurations are refused by us too, 3 are accepted. We refuse 9 that Tailcall accepts: 7 use an output type as input, and 2 use forms of `batchKey` that we do not have yet.
+A few requests move between the first and the fifth row from run to run, because 1.6.14 does not always give the same answer.
+
+Of the configurations that got no request: 52 cases have none, 14 are skipped by Tailcall, 2 use something we do not support (`showcase`, Apollo). 56 invalid ones are refused by us too, and 6 are accepted. We refuse 8 that Tailcall accepts: 7 use an output type as input, and one takes the port of a server from an argument.
 
 **The temporal-saga-grpc configuration.** `tests/conformance/config.ts` sends 22 requests to both servers, with mock upstreams, and compares answers and upstream calls. 19 are the same. In the other three we make one call instead of two for the same address, encode a `/` in an ID, and refuse an unknown field. That comparison did not use the real services. A later run of commit `9d22dcf` did, with Temporal, the Collector and Jaeger: one mutation gave one connected trace of 18 spans ([#159](https://github.com/kevinmichaelchen/temporal-saga-grpc/pull/159)). A browser as the client is untested.
 
+**Connections.** `tests/secure.ts` (29 checks) covers HTTPS, certificates that are not trusted, HTTP/2, proxies and gRPC, and `tests/tracing.ts` (43 checks) covers telemetry.
+
 ## Hostile input
 
-- `tests/hostile.py`: broken and endless requests, recursive and huge queries, and upstreams that lie, hang, or send garbage. No crash, no hang, 72 MB at the end.
-- `tests/sharing.ts`: 137,867 overlapping requests from 100 clients, with failing upstreams and clients that leave early. No wrong answer.
-
-- `tests/leak.py`: an earlier build had a bug here. With `dedupe` and forwarded headers, a crafted body could pass for another client's request and get that client's answer. It is fixed, and this test covers it.
+- `tests/hostile.py`: broken and endless requests, recursive and huge queries, and upstreams that lie, hang, or send garbage. No crash, no hang, 91 MB at the end.
+- `tests/sharing.ts`: 164,240 overlapping requests from 100 clients, with failing upstreams and clients that leave early. No wrong answer.
+- `tests/leak.py`: a crafted body must not pass for another client's request and get that client's answer. Two bugs of this kind were found and fixed. The second one also mixed up replies of `@cache`, `httpCache` and `dedupe` in configurations with more than 128 hosts, and could do so for gRPC messages that differ in one byte.
 
 This is testing, not a security review.
 
 ## What Blood made hard
 
-- **No GraphQL, and no async functions.** The parser, validator, planner and event loop are all written here, about 6,000 lines with tests.
+- **No GraphQL, and no async functions.** The parser, validator, planner and event loop are all written here, about 15,000 lines with tests.
 - **Ownership is strict.** A value that borrows from another cannot be stored beside it while that one changes, so the schema, query and plan travel as separate parameters everywhere. There are no reference-counted pointers, so shared JSON documents need hand-written counting.
 - **A trap ends the process.** All arithmetic and indexing on outside data needs care that Rust would contain in one task.
-- **TLS is unaudited**, so `https://` upstreams are refused.
+- **Blood's own TLS is unaudited.** `https://` uses its binding to AWS-LC. The certificate checks around it are still Blood's.
 
-What helped: compiler errors usually name the fix, a release build takes about 11 seconds, and the binary is 1 MB against 18 MB.
+What helped: compiler errors usually name the fix, a release build takes about 26 seconds, and the binary is 12 MB against 18 MB.

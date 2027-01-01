@@ -10,6 +10,9 @@ One event loop per CPU core. Each loop owns its client connections, upstream con
 |---|---|---|
 | `tape` | JSON as a flat list of nodes that point into the original bytes | yes |
 | `gql` | GraphQL lexer and parser, for schemas and queries | yes |
+| `rpc` | Protobuf: `.proto` files, descriptors, messages to and from JSON | yes |
+| `login` | Passwords and signed tokens for `@protected` | yes |
+| `script` | JavaScript for `@js`, `onRequest` and `onResponseBody`, in BloodJS | yes |
 | `schema` | Turns config files into a checked schema. Directives, templates, N+1 detection | yes |
 | `engine` | Validates queries, plans them, says which upstream calls are needed, writes the response | yes |
 | `server` | The event loop: clients, upstreams, timeouts, limits | no |
@@ -26,7 +29,7 @@ Why it could be fast: query plans are cached, upstream JSON is never turned into
 - `check`, with N+1 detection.
 - Anything else in a config is an error that names the directive or option.
 
-Not in this milestone: unions and interfaces, `https://` upstreams, subscriptions, and everything marked "Later" in [research.md](research.md).
+Not in the first scope, and added since: everything else in [research.md](research.md). What is still missing is in [differences.md](differences.md).
 
 ## Steps
 

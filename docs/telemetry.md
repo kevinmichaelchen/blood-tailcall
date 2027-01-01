@@ -1,4 +1,4 @@
-# Tracing with OpenTelemetry
+# OpenTelemetry
 
 ## Trace context
 
@@ -22,16 +22,40 @@ A header of the same name under `headers` of an `@http` wins.
 schema @telemetry(export: { otlp: { url: "http://localhost:4318" } }) { query: Query }
 ```
 
-- **OTLP over HTTP only**, as JSON. Tailcall uses gRPC. Port 4317 is therefore an error at the start that points to 4318. On any other port a gRPC-only collector shows up as the warning below.
+- **OTLP over HTTP or HTTPS**, as JSON. Tailcall uses gRPC. Port 4317 is therefore an error at the start that points to 4318. On any other port a gRPC-only collector shows up as the warning below.
 - `/v1/traces` is added to the address if it is not there. `headers: [{key, value}]` works, also with `{{.env.NAME}}`.
 - The service is called `tailcall`, or whatever `OTEL_SERVICE_NAME` says.
-- Only traces are exported, no metrics or logs. `stdout`, `prometheus`, `apollo` and `requestHeaders` are errors at the start, and so is `https://`.
+- `requestHeaders: ["x-tenant"]` adds these headers of the client to the request span. Do not list one that holds a secret.
+
+| `export` | What it does |
+|---|---|
+| `otlp: {url, headers}` | Traces, metrics and logs to a collector |
+| `stdout: {pretty}` | The same as JSON lines on standard output |
+| `prometheus: {path}` | Metrics only, as text at `path` (default `/metrics`) |
+
+Only one export is allowed. `apollo` is an error at the start.
+
+### Traces
 
 | Span | Kind | Name |
 |---|---|---|
 | Request | Server | `POST /graphql`, with the type and name of the operation |
 | Upstream call | Client | `GET /orgs/{args.id}`, the path as the configuration has it. The real address is in `url.full`, including IDs and query parameters |
 | Waited for another client's call | Internal | `GET /orgs/{args.id} (shared)` |
+
+### Metrics
+
+| Name | Counts |
+|---|---|
+| `http.server.request.count`, `http.server.request.duration` | Requests of clients |
+| `http.client.request.count`, `http.client.request.duration` | Calls to upstreams, by route and status |
+| `cache.hit_rate` | The part that `httpCache` answered, if it is on |
+
+They are sent every 60 seconds, or every `OTEL_METRIC_EXPORT_INTERVAL` milliseconds. Prometheus writes the names with `_`.
+
+### Logs
+
+One record for each failed upstream call, tied to its span, and the `console` output of scripts.
 
 ## Shared calls
 

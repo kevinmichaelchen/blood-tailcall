@@ -1,6 +1,6 @@
 # blood-tailcall
 
-Runs [Tailcall](https://github.com/tailcallhq/tailcall) configurations: GraphQL in, REST calls out, no resolver code. Written from scratch in Blood 0.0.28.
+Runs [Tailcall](https://github.com/tailcallhq/tailcall) configurations: GraphQL in; REST, gRPC and GraphQL calls out; no resolver code. Written from scratch in Blood 0.0.28.
 
 **This is an experiment.** It has had no security review. Do not use it in production.
 
@@ -11,7 +11,15 @@ blood build cli.main --release -o ./blood-tailcall
 ./blood-tailcall start server.graphql types.graphql
 ```
 
-Supported: `@server`, `@upstream`, `@http` (with `batchKey` and `dedupe`), `@expr`, `@telemetry` (traces over OTLP/HTTP), W3C trace context and baggage, queries, mutations, introspection. Anything else stops the start with an error that names it.
+| Area | Supported |
+|---|---|
+| Sources | `@http`, `@grpc` (`.proto` files or reflection), `@graphQL`, `@call`, `@expr`, `@js`, each with `batchKey` and `dedupe` where Tailcall has them |
+| Connections | `http://`, `https://` (TLS 1.3 only), HTTP/2, proxies |
+| Schema | `@modify`, `@omit`, `@addField`, `@alias`, `@discriminate`, `@link`, interfaces, unions, federation |
+| Operation | `@cache`, `httpCache`, `@protected` (basic auth and JWT), CORS, `@rest`, batched requests, scripts for `onRequest` and `onResponseBody` |
+| Telemetry | Traces, metrics and logs over OTLP/HTTP, Prometheus, stdout, W3C trace context and baggage |
+
+Anything else stops the start with an error that names it. To trust your own certificate authority, name its PEM file in `SSL_CERT_FILE`. It then replaces the system's list.
 
 | Document | Holds |
 |---|---|
@@ -26,14 +34,17 @@ Supported: `@server`, `@upstream`, `@http` (with `batchKey` and `dedupe`), `@exp
 `TAILCALL` is the 1.6.14 binary, `SOURCE` a clone of `9bany/tailcall`, `OHA` the `oha` load generator.
 
 ```sh
-blood test
+blood test cli engine gql login rpc schema script server tape
 python3 tests/hostile.py ./blood-tailcall
 bun tests/sharing.ts $PWD/blood-tailcall
 python3 tests/leak.py ./blood-tailcall
 bun tests/tracing.ts $PWD/blood-tailcall
+bun tests/secure.ts $PWD/blood-tailcall
 bun tests/conformance/execution.ts $PWD/blood-tailcall $TAILCALL $SOURCE
 bun tests/conformance/config.ts $PWD/blood-tailcall $TAILCALL CONFIG_DIRECTORY
 (cd bench/mock && go build -o mock .) && python3 bench/run.py ./blood-tailcall $TAILCALL $OHA
 ```
 
-`bench/graphql-benchmarks.graphql` comes from [tailcallhq/graphql-benchmarks](https://github.com/tailcallhq/graphql-benchmarks). Tailcall's test cases are (c) Tailcall Inc., Apache-2.0. They are read from a clone and not copied here.
+`blood check` and `blood lint` need the package names too. Without them they stop at the command line tool inside BloodJS, which we give no permissions. For the same reason `blood test` ends with `refused=17` although every test passes.
+
+`bench/graphql-benchmarks.graphql` comes from [tailcallhq/graphql-benchmarks](https://github.com/tailcallhq/graphql-benchmarks). Tailcall's test cases are (c) Tailcall Inc., Apache-2.0. They are read from a clone and not copied here. Licences of what is built into the binary: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
