@@ -1,0 +1,53 @@
+/// Sockets by number. `std.os.Fd` must be used up exactly once, which does not fit a table of
+/// connections, so the tables keep the number and these functions borrow it for one call.
+namespace server
+
+@derive(Copy, Eq)
+enum Got { Some { n: u64 }, End, Later, Broken }
+
+fn take(raw: i32, mut into: std.bytes.Bytes, max: u64) -> Got needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Net.recv_upto(fd, mut into, max)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(n) => if n == 0 { .End } else { .Some { n } },
+        .Err(e) => if e.kind is .WouldBlock { .Later } else { .Broken },
+    }
+}
+
+fn give(raw: i32, tx: std.bytes.Bytes, from: u64) -> Got needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Net.send_from(fd, tx, from)
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(n) => .Some { n },
+        .Err(e) => if e.kind is .WouldBlock { .Later } else { .Broken },
+    }
+}
+
+fn close(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+/// Says that nothing more will be sent, so that the peer can read everything before the end.
+fn finish_sending(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.shutdown_write(fd) catch { _ => () }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Starts connecting. Gives the socket, and whether it is already connected.
+fn dial(addr: std.sys.SocketAddr) -> Option<(i32, bool)> needs { std.sys.Net } {
+    match move (try std.sys.Net.connect_start(addr)) {
+        .Ok(started) => match move started {
+            .Connected(fd) => .Some((std.os.into_raw(move fd), true)),
+            .InProgress(fd) => .Some((std.os.into_raw(move fd), false)),
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn dial_done(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let r = try std.sys.Net.connect_finish(fd)
+    let _ = std.os.into_raw(move fd)
+    r is .Ok(_)
+}

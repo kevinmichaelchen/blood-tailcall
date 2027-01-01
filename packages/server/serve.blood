@@ -1,0 +1,159 @@
+/// Starting the server: the listener, one event loop per core, and a thread for names.
+namespace server
+
+pub struct Trouble { pub why: str }
+
+priv const NAMES_AGE_S: i64 = 30
+
+/// Serves until the process ends.
+pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble } {
+    let name = if s.server.hostname == "localhost" { "127.0.0.1" } else { s.server.hostname.clone() }
+    let addr = std.sys.SocketAddr.parse_ip(name, s.server.port) catch { _ => fail Trouble { why: "'${s.server.hostname}' is not an address to listen on" } }
+    let listener = match move (try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })) {
+        .Ok(fd) => fd,
+        .Err(_) => fail Trouble { why: "could not listen on ${s.server.hostname}:${s.server.port}. Is the port in use?" },
+    }
+    let port = std.sys.Net.local_port(listener) catch { _ => s.server.port }
+    let count = if s.server.workers > 0 { std.num.min(s.server.workers, 256) } else { std.num.max(std.tasks.Tasks.width(), 1) }
+
+    // Addresses by host, written by the thread that looks them up.
+    let table = std.sync.Mutex.new(look_up(s, []))
+    let version = std.sync.Atomic.new(1u64)
+    let inbox: Vec<std.sync.Channel<i32>> = Vec.new_linear<std.sync.Channel<i32>>()
+    for _ in 0..count { inbox.push_linear(std.sync.Channel.unbounded<i32>()) }
+    let load = std.Vec.zeroed_atomic_u64(count)
+    let wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    let polls = std.sync.Channel.unbounded<(u64, std.sys.Poller)>()
+    let good = true
+    for i in 0..count {
+        let opened = try {
+            let p = std.sys.Poll.open()?
+            wake.push_linear(p.waker(std.sys.Token { raw: WAKE })?)
+            let _ = polls.try_send((i, p))
+        }
+        if opened is .Err(_) { good = false }
+    }
+    if good {
+        ready(port)
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+            jobs.push(fork { keep_names(s, table, version) })
+            for _ in 0..count {
+                jobs.push(fork { if (try polls.recv()) is .Ok((me, poll)) { run_loop(s, limits, inbox[me], load[me], table, version, poll) } })
+            }
+            accept_all(listener, limits, inbox, load, wake)
+            for j in move jobs { j.join_ok() }
+        }
+    }
+    std.Vec.drain_with<std.sys.Waker>(move wake, |move w: std.sys.Waker| { w.release() })
+    std.Vec.drain_with<std.sync.Channel<i32>>(move inbox, |move c: std.sync.Channel<i32>| { std.sync.Channel.release(move c) })
+    let _ = std.sync.Mutex.into_inner(move table)
+    std.sync.Channel.release(move polls)
+    std.sys.Net.close_quiet(move listener)
+    if !good { fail Trouble { why: "the system refused to open an event queue" } }
+}
+
+priv fn look_up(s: schema.Schema, old: Vec<Vec<std.sys.SocketAddr>>) -> Vec<Vec<std.sys.SocketAddr>> needs { std.sys.Dns } {
+    let out: Vec<Vec<std.sys.SocketAddr>> = []
+    for i in 0..s.hosts.len() {
+        let h = s.hosts[i]
+        let found: Vec<std.sys.SocketAddr> = []
+        if (try std.sys.SocketAddr.parse_ip(h.dial, h.port)) is .Ok(a) { found.push(a) }
+        else if (try std.sys.Dns.resolve(h.dial)) is .Ok(list) { found = std.sys.SocketAddr.from_dns(list, h.port) catch { _ => [] } }
+        // An old answer is better than none while the name server is away.
+        if found.is_empty() && i < old.len() { found = old[i].clone() }
+        out.push(found)
+    }
+    out
+}
+
+priv fn keep_names(s: schema.Schema, shared: std.sync.Mutex<Vec<Vec<std.sys.SocketAddr>>>, version: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Dns } {
+    let table: Vec<Vec<std.sys.SocketAddr>> = shared.with { mut t => t.clone() }
+    while true {
+        let missing = table.find_index({ a => a.is_empty() }) is .Some(_)
+        std.sys.Clock.sleep(std.time.Duration { ns: (if missing { 2 } else { NAMES_AGE_S }) * 1_000_000_000 })
+        let fresh = look_up(s, table)
+        if fresh != table {
+            table = fresh
+            let copy = table.clone()
+            shared.with { mut t => t = copy.clone() }
+            let _ = version.fetch_add(1, .AcqRel)
+        }
+    }
+}
+
+priv fn accept_all(listener: std.os.Fd, limits: Limits, inbox: Vec<std.sync.Channel<i32>>, load: Vec<std.sync.Atomic<u64>>, wake: Vec<std.sys.Waker>) needs { std.sys.Net, std.sys.Clock } {
+    let count = load.len_linear()
+    while true {
+        match move (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(fd) => {
+                let best: u64 = 0
+                let least: u64 = std.u64.MAX
+                let total: u64 = 0
+                for i in 0..count {
+                    let n = load[i].load(.Relaxed)
+                    total += n
+                    if n < least { least = n; best = i }
+                }
+                if total >= limits.clients { std.sys.Net.close_quiet(move fd); continue }
+                let _ = load[best].fetch_add(1, .Relaxed)
+                let _ = inbox[best].try_send(std.os.into_raw(move fd))
+                wake[best].wake()
+            }
+            // Out of descriptors, most likely. Waiting lets some connections end.
+            .Err(_) => std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }),
+        }
+    }
+}
+
+priv fn run_loop(s: schema.Schema, limits: Limits, inbox: std.sync.Channel<i32>, load: std.sync.Atomic<u64>, shared: std.sync.Mutex<Vec<Vec<std.sys.SocketAddr>>>, version: std.sync.Atomic<u64>, move poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let hosts: Vec<Host> = []
+    for _ in s.hosts { hosts.push(Host { queue: std.VecDeque.new() }) }
+    let r = Reactor {
+        poll, engine: engine.Engine.new(s, limits.engine, limits.query), limits: limits.clone(), sharing: Map.new(), flying: Map.new(), hosts,
+        finished: std.VecDeque.new(), wanted: wanted_headers(s), scratch: std.bytes.Bytes.new(),
+    }
+    let seen: u64 = 0
+    let swept: u64 = 0
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    while true {
+        // Deadlines only need checking while something is open.
+        let busy = r.clients.len() > r.free_clients.len() || r.ups.len() > r.free_ups.len()
+        let _ = std.sys.Poll.wait(mut r.poll, mut events, if busy { .Some(200_000_000) } else { .None }) catch { _ => 0 }
+        r.tick()
+        let latest = version.load(.Acquire)
+        if latest != seen {
+            seen = latest
+            let table: Vec<Vec<std.sys.SocketAddr>> = shared.with { mut t => t.clone() }
+            for i in 0..table.len() { r.hosts[i].addrs = table[i].clone(); r.hosts[i].good = 0 }
+        }
+        while true {
+            let raw: i32 = match inbox.try_recv() { .Ok(raw) => raw, .Err(_) => break }
+            r.welcome(raw)
+        }
+        for e in events {
+            if e.token.raw == WAKE { continue }
+            r.event(s, e)
+            r.settle(s)
+        }
+        if r.now >= swept + 200 { swept = r.now; r.sweep(s); r.settle(s) }
+        if r.closed > 0 { let _ = load.fetch_sub(r.closed, .Relaxed); r.closed = 0 }
+    }
+}
+
+/// The headers that templates use, and the ones that are passed on.
+priv fn wanted_headers(s: schema.Schema) -> Vec<str> {
+    let out = s.upstream.allowed_headers.clone()
+    for h in s.https {
+        note(h.path, mut out)
+        for p in h.query { note(p.value, mut out) }
+        for p in h.headers { note(p.value, mut out) }
+        if h.body is .Some(b) { note(b, mut out) }
+    }
+    for t in s.exprs { note(t, mut out) }
+    out
+}
+
+priv fn note(t: schema.Template, mut out: Vec<str>) {
+    for x in t.segs { if x is .Expr { of, path, .. } { if of is .Headers && !out.contains(path[0]) { out.push(path[0].clone()) } } }
+}

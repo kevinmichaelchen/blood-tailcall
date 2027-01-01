@@ -1,0 +1,9 @@
+Package {
+    name: "server", version: "0.1.0", src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env, .Fs, .Stdio, .Net, .Process, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "schema" }, Dep { name: "gql" }, Dep { name: "tape" }, Dep { name: "engine" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

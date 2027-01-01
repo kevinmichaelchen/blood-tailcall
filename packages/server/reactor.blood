@@ -1,0 +1,249 @@
+/// One event loop. It owns its connections, its upstream connections and its query plans, and
+/// shares nothing with the other loops but the list of addresses.
+namespace server
+
+pub struct Limits {
+    pub head: u64 = 32_768,
+    pub body: u64 = 1_048_576,
+    pub reply: u64 = 33_554_432,
+    /// Connections from clients, for the whole server.
+    pub clients: u64 = 20_000,
+    /// Upstream connections to one host, for one loop. More requests wait in line.
+    pub upstream: u64 = 128,
+    /// Milliseconds.
+    pub read_ms: u64 = 30_000,
+    pub write_ms: u64 = 30_000,
+    pub idle_ms: u64 = 75_000,
+    pub request_ms: u64 = 120_000,
+    pub engine: engine.Limits = engine.Limits {},
+    pub query: gql.Limits = gql.Limits {},
+}
+
+@derive(Copy, Eq)
+enum ClientState { Free, Reading, Waiting, Writing, Draining }
+
+struct Client {
+    raw: i32 = -1,
+    gen: u32 = 0,
+    state: ClientState = .Free,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    sent: u64 = 0,
+    scan: u64 = 0,
+    /// The body of a chunked request, decoded so far, and how much of `rx` it came from.
+    body: std.bytes.Bytes,
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    decoded: u64 = 0,
+    continued: bool = false,
+    keep: bool = true,
+    ended: bool = false,
+    /// The socket may hold more than was read.
+    more: bool = false,
+    deadline: u64 = 0,
+}
+
+/// An execution, and the clients that wait for it.
+struct Job {
+    run: engine.Run,
+    live: bool = false,
+    gen: u32 = 0,
+    clients: Vec<(u32, u32)> = [],
+    key: Option<str> = .None,
+    deadline: u64 = 0,
+}
+
+@derive(Copy)
+struct Waiter { job: u32, gen: u32, call: u32 }
+
+/// An upstream request, which may be waiting for a connection.
+struct Fetch {
+    live: bool = false,
+    gen: u32 = 0,
+    host: u32 = 0,
+    tx: std.bytes.Bytes,
+    get: bool = true,
+    waiters: Vec<Waiter> = [],
+    key: Option<str> = .None,
+    /// Addresses tried without success.
+    tries: u64 = 0,
+    retried: bool = false,
+    conn: u32 = NONE,
+    deadline: u64 = 0,
+}
+
+@derive(Copy, Eq)
+enum UpState { Free, Connecting, Busy, Idle }
+
+struct Up {
+    raw: i32 = -1,
+    gen: u32 = 0,
+    state: UpState = .Free,
+    host: u32 = 0,
+    addr: u64 = 0,
+    fetch: u32 = NONE,
+    sent: u64 = 0,
+    rx: std.bytes.Bytes,
+    scan: u64 = 0,
+    head: Option<http.ReplyHeadSpan> = .None,
+    keep: bool = false,
+    body: std.bytes.Bytes,
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new(),
+    decoded: u64 = 0,
+    reused: bool = false,
+    deadline: u64 = 0,
+}
+
+struct Host { addrs: Vec<std.sys.SocketAddr> = [], good: u64 = 0, open: u64 = 0, idle: Vec<u32> = [], queue: std.VecDeque<u32> }
+
+enum Outcome { Reply { status: u16, body: Vec<u8> }, Failed { why: str } }
+struct Finished { waiters: Vec<Waiter>, outcome: Outcome }
+
+const NONE: u32 = 0xffff_ffff
+const WAKE: u64 = 0xffff_ffff_ffff_ffff
+
+struct Reactor {
+    poll: std.sys.Poller,
+    engine: engine.Engine,
+    limits: Limits,
+    clients: Vec<Client> = [],
+    free_clients: Vec<u32> = [],
+    jobs: Vec<Job> = [],
+    free_jobs: Vec<u32> = [],
+    /// Executions that other requests can join, by request.
+    sharing: Map<str, u32>,
+    fetches: Vec<Fetch> = [],
+    free_fetches: Vec<u32> = [],
+    /// Upstream requests that other executions can join, by address.
+    flying: Map<str, u32>,
+    ups: Vec<Up> = [],
+    free_ups: Vec<u32> = [],
+    hosts: Vec<Host> = [],
+    /// Work that is done in a loop instead of by recursion.
+    finished: std.VecDeque<Finished>,
+    again: Vec<u32> = [],
+    /// Request headers that the configuration can refer to or forwards.
+    wanted: Vec<str> = [],
+    now: u64 = 0,
+    closed: u64 = 0,
+    date: http.DateCache = http.DateCache.new(),
+    scratch: std.bytes.Bytes,
+}
+
+/// A token is 1 bit of kind, 31 bits of generation and 32 bits of index.
+@inline fn client_token(i: u32, gen: u32) -> std.sys.Token { std.sys.Token { raw: ((gen & 0x7fff_ffff).to_u64() << 32) | i.to_u64() } }
+@inline fn up_token(i: u32, gen: u32) -> std.sys.Token { std.sys.Token { raw: (1u64 << 63) | ((gen & 0x7fff_ffff).to_u64() << 32) | i.to_u64() } }
+
+fn both() -> std.sys.Interest { std.sys.Interest.of(.Readable).with(.Writable).with(.Edge) }
+
+fn Reactor.tick(mut r: Reactor) needs { std.sys.Clock } { r.now = std.sys.Clock.now() / 1_000_000 }
+
+fn Reactor.event(mut r: Reactor, s: schema.Schema, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let raw = e.token.raw
+    let i = (raw & 0xffff_ffff).to_u32()
+    let gen = ((raw >> 32) & 0x7fff_ffff).to_u32()
+    let at = i.to_u64()
+    if raw >> 63 == 0 {
+        if at >= r.clients.len() { return }
+        if r.clients[at].gen & 0x7fff_ffff != gen || r.clients[at].state is .Free { return }
+        if e.writable && r.clients[at].state is .Writing { r.flush(i) }
+        if e.readable || e.hangup { r.clients[at].more = true; r.serve(s, i) }
+    } else {
+        if at >= r.ups.len() { return }
+        if r.ups[at].gen & 0x7fff_ffff != gen || r.ups[at].state is .Free { return }
+        if r.ups[at].state is .Connecting {
+            if !e.writable && !e.hangup && !e.error { return }
+            r.connected(s, i)
+            return
+        }
+        if e.writable { r.send(s, i) }
+        if (e.readable || e.hangup) && !(r.ups[at].state is .Free) { r.receive(s, i, e.hangup) }
+    }
+}
+
+/// Delivers replies and continues clients until nothing is left to do.
+fn Reactor.settle(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while true {
+        if r.finished.pop_front() is .Some(f) { r.deliver(s, move f); continue }
+        if r.again.is_empty() { return }
+        let i = r.again.pop() ?? 0
+        r.serve(s, i)
+    }
+}
+
+fn Reactor.deliver(mut r: Reactor, s: schema.Schema, move f: Finished) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Finished { waiters, outcome } = move f
+    let doc: Option<u32> = .None
+    let status: u16 = 0
+    let why = ""
+    match move outcome {
+        .Failed(w) => why = w,
+        .Reply { status: code, body } => {
+            status = code
+            if body.is_empty() { body = std.bytes.of_str("null") }
+            let parsed: Option<tape.Doc> = try { .Some(tape.Doc.parse(move body)?) } catch { _ => .None }
+            if move parsed is .Some(d) { doc = .Some(r.engine.docs.add(move d)) }
+            else if code < 300 { why = "The upstream reply is not valid JSON." }
+        }
+    }
+    if status >= 300 && status < 400 { why = "The upstream answered with a redirect ($status), which is not followed." }
+    for w in waiters {
+        let j = w.job.to_u64()
+        if r.jobs[j].gen != w.gen || !r.jobs[j].live { continue }
+        let reply: engine.Reply = .Failed { why: why.clone() }
+        if why == "" {
+            if doc is .Some(d) { r.engine.docs.hold(d) }
+            reply = if status >= 400 { .Status { code: status, doc } } else { .Ok { doc: doc ?? 0 } }
+        }
+        r.engine.reply(s, mut r.jobs[j].run, w.call, move reply)
+        r.proceed(s, w.job)
+    }
+    if doc is .Some(d) { r.engine.docs.release(d) }
+}
+
+/// Sends what an execution asks for, or its answer if it is done.
+fn Reactor.proceed(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = j.to_u64()
+    if r.jobs[at].run.done() { r.complete(s, j); return }
+    let calls = std.mem.replace(mut r.jobs[at].run.outbox, [])
+    for c in move calls { r.fetch(s, j, move c) }
+}
+
+fn Reactor.complete(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at = j.to_u64()
+    let run = std.mem.replace(mut r.jobs[at].run, engine.Run.none())
+    r.jobs[at].live = false
+    r.jobs[at].gen += 1
+    let clients = std.mem.replace(mut r.jobs[at].clients, [])
+    if std.mem.replace(mut r.jobs[at].key, .None) is .Some(k) { let _ = r.sharing.remove(k) }
+    r.free_jobs.push(j)
+    let out = std.mem.replace(mut r.scratch, std.bytes.Bytes.new())
+    out.clear()
+    r.engine.write(s, run, mut out)
+    r.engine.finish(mut run)
+    for (c, gen) in clients {
+        let k = c.to_u64()
+        if r.clients[k].gen == gen && r.clients[k].state is .Waiting { r.respond(s, c, 200, "application/json", out) }
+    }
+    if out.cap() > 4_194_304 { out = std.bytes.Bytes.new() }
+    r.scratch = out
+}
+
+/// Ends what has taken too long.
+fn Reactor.sweep(mut r: Reactor, s: schema.Schema) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0..r.jobs.len() {
+        if !r.jobs[i].live || r.jobs[i].deadline > r.now { continue }
+        r.jobs[i].run.kill("The request took too long.")
+        r.complete(s, i.to_u32())
+    }
+    for i in 0..r.fetches.len() {
+        if r.fetches[i].live && r.fetches[i].deadline <= r.now { r.abandon(s, i.to_u32(), "The upstream did not answer in time.") }
+    }
+    for i in 0..r.ups.len() {
+        if r.ups[i].deadline > r.now { continue }
+        match r.ups[i].state { .Idle => r.drop_up(i.to_u32()), .Connecting => r.refused(s, i.to_u32()), _ => () }
+    }
+    for i in 0..r.clients.len() {
+        if r.clients[i].deadline > r.now { continue }
+        match r.clients[i].state { .Free | .Waiting => (), _ => r.drop_client(i.to_u32()) }
+    }
+}

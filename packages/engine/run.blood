@@ -79,6 +79,11 @@ pub const FIRST_EXPR: u32 = 2
 
 priv const HERE: Ref = Ref { doc: EMPTY_DOC, node: 0 }
 
+/// A run of nothing, to fill an empty place in a table.
+pub fn Run.none() -> Run {
+    Run { plan: 0, args: [], headers: [], empty: tape.Doc.new(), open: [], group_at: Map.new(), call_at: Map.new(), next_root: std.u32.MAX }
+}
+
 pub fn Run.done(r: Run) -> bool { r.dead is .Some(_) || (r.waiting == 0 && r.groups.is_empty() && r.next_root == std.u32.MAX) }
 
 /// Ends a request early. Replies that are still on their way no longer matter.
