@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Measures this server and Tailcall with the same upstream, load and machine.
 
-usage: bench/run.py OURS TAILCALL OHA [--rounds 5] [--seconds 1] [--only NAME] [--out FILE]
+TAILCALL can also be another build of this server, to compare the two.
+
+usage: bench/run.py OURS TAILCALL OHA [--rounds 5] [--seconds 1] [--only NAME] [--telemetry] [--out FILE]
 
 Both servers run the whole time, and take turns under load, so that heat and other
 programs disturb both alike. Only one is under load at any moment.
@@ -45,7 +47,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("ours"); p.add_argument("tailcall"); p.add_argument("oha")
     p.add_argument("--rounds", type=int, default=5); p.add_argument("--seconds", type=float, default=1)
-    p.add_argument("--only", default=""); p.add_argument("--out")
+    p.add_argument("--telemetry", action="store_true", help="export spans from OURS, to the mock"); p.add_argument("--only", default=""); p.add_argument("--out")
     a = p.parse_args()
     texts = configs(open(f"{HERE}/graphql-benchmarks.graphql").read())
     procs, tmp, result = [], tempfile.mkdtemp(), {}
@@ -67,7 +69,9 @@ def main():
             servers = {}
             for name, port, exe in [("blood", 8311, a.ours), ("tailcall", 8312, a.tailcall)]:
                 path = f"{tmp}/{name}-{kind}.graphql"
-                open(path, "w").write(texts[kind].replace("port: 8000", f"port: {port}"))
+                text = texts[kind].replace("port: 8000", f"port: {port}")
+                if a.telemetry and name == "blood": text = text.replace("@server(", '@telemetry(export: {otlp: {url: "http://127.0.0.1:3000"}}) @server(')
+                open(path, "w").write(text)
                 log = open(f"{tmp}/{name}.log", "w")
                 proc = subprocess.Popen([exe, "start", path], stdout=log, stderr=log, env={**os.environ, "TAILCALL_TRACKER": "false", "LOG_LEVEL": "error"})
                 procs.append(proc); servers[name] = (port, proc.pid)

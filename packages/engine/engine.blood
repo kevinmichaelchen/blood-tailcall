@@ -104,7 +104,8 @@ pub fn Engine.reply(mut e: Engine, s: schema.Schema, mut run: Run, id: u32, move
     run.reply(mut e.docs, s, e.plans.plan(run.plan), e.limits, id, move reply)
 }
 
-pub fn Engine.write(e: Engine, s: schema.Schema, run: Run, mut out: std.bytes.Bytes) {
+/// Writes the response, and gives the number of errors in it.
+pub fn Engine.write(e: Engine, s: schema.Schema, run: Run, mut out: std.bytes.Bytes) -> u64 {
     run.write(e.docs, s, e.plans.plan(run.plan), e.limits, mut out)
 }
 
@@ -112,6 +113,12 @@ pub fn Engine.write(e: Engine, s: schema.Schema, run: Run, mut out: std.bytes.By
 pub fn Engine.finish(mut e: Engine, mut run: Run) {
     run.release(mut e.docs)
     e.plans.release(run.plan)
+}
+
+/// The kind and name of the operation.
+pub fn Engine.label(e: Engine, run: Run) -> (str, str) {
+    let p = e.plans.plan(run.plan)
+    (if p.kind is .Mutation { "mutation" } else { "query" }, p.name.clone())
 }
 
 /// Whether requests with the same body can share one execution.

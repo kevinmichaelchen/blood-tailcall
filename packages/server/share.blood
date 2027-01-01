@@ -17,7 +17,8 @@ struct Place { loop_id: u32, op: bool, slot: u32, gen: u32 }
 /// Work that may start once it is clear that no other loop is doing it.
 struct Ask { key: str, op: bool, slot: u32, gen: u32 }
 
-struct Result { status: u16, body: Vec<u8>, why: str }
+/// `trace` is where the work was done, and `errors` counts those in a GraphQL response.
+struct Result { status: u16, body: Vec<u8>, why: str, trace: Trace, errors: u64 }
 struct Told { key: str, result: Result }
 struct Parcel { to: Place, result: Result }
 
@@ -40,7 +41,7 @@ fn Reactor.trade(mut r: Reactor, s: schema.Schema, me: u32, flights: std.sync.Mu
         }
         for i in 0..told.len() {
             for to in waiting[i] {
-                let result = Result { status: told[i].result.status, body: told[i].result.body.clone(), why: told[i].result.why.clone() }
+                let result = Result { status: told[i].result.status, body: told[i].result.body.clone(), why: told[i].result.why.clone(), trace: told[i].result.trace, errors: told[i].result.errors }
                 let _ = mail[to.loop_id.to_u64()].try_send(Parcel { to, result })
                 wake[to.loop_id.to_u64()].wake()
             }
@@ -63,21 +64,22 @@ priv fn Reactor.begin(mut r: Reactor, s: schema.Schema, a: Ask) needs { std.sys.
         return
     }
     // It was given up in the meantime. Others may have joined already.
-    r.told.push(Told { key: a.key.clone(), result: Result { status: 0, body: [], why: "The request took too long." } })
+    r.told.push(Told { key: a.key.clone(), result: Result { status: 0, body: [], why: "The request took too long.", trace: Trace {}, errors: 0 } })
 }
 
 /// Takes what another loop has finished.
 fn Reactor.unpack(mut r: Reactor, s: schema.Schema, move p: Parcel) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let Parcel { to, result } = move p
-    let Result { status, body, why } = move result
+    let Result { status, body, why, trace, errors } = move result
+    let origin = Origin { trace: if trace.span != 0 { .Some(trace) } else { .None } }
     let at = to.slot.to_u64()
     if !to.op {
-        if r.fetches[at].live && r.fetches[at].gen == to.gen { r.settle_fetch(to.slot, if why == "" { .Reply { status, body } } else { .Failed { why } }) }
+        if r.fetches[at].live && r.fetches[at].gen == to.gen { r.fetches[at].origin = origin; r.settle_fetch(s, to.slot, if why == "" { .Reply { status, body } } else { .Failed { why } }) }
         return
     }
     if !r.jobs[at].live || r.jobs[at].gen != to.gen { return }
     if why != "" { r.jobs[at].run.kill(why); r.complete(s, to.slot); return }
     let out = std.bytes.Bytes.new()
     out.push_bytes(body)
-    r.hand_out(s, to.slot, out)
+    r.hand_out(s, to.slot, out, errors, origin)
 }

@@ -15,9 +15,9 @@ priv struct Writer {
 /// What a writer reads from.
 priv struct Source { run: view Run, docs: view Docs, s: view schema.Schema, plan: view Plan, limits: Limits }
 
-/// Appends `{"data": ..}` for a finished run.
-pub fn Run.write(r: Run, docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, mut out: std.bytes.Bytes) {
-    if r.dead is .Some(why) { push_problems(mut out, [Problem { msg: why.clone(), pos: .None }]); return }
+/// Appends `{"data": ..}` for a finished run, and gives the number of errors.
+pub fn Run.write(r: Run, docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, mut out: std.bytes.Bytes) -> u64 {
+    if r.dead is .Some(why) { push_problems(mut out, [Problem { msg: why.clone(), pos: .None }]); return 1 }
     let x = Source { run: r, docs, s, plan, limits }
     let start = out.len()
     let w = Writer { out: std.mem.replace(mut out, std.bytes.Bytes.new()), errors: std.bytes.Bytes.new() }
@@ -36,6 +36,7 @@ pub fn Run.write(r: Run, docs: Docs, s: schema.Schema, plan: Plan, limits: Limit
         w.out.push_byte('}')
     }
     out = std.mem.replace(mut w.out, std.bytes.Bytes.new())
+    if w.dead { 1 } else { w.error_count }
 }
 
 priv const HERE_ROOT: Ref = Ref { doc: EMPTY_DOC, node: 0 }

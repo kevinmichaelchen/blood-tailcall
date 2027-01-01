@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -51,7 +53,7 @@ func main() {
 	for i := 1; i <= 10; i++ {
 		users[strconv.Itoa(i)], _ = json.MarshalIndent(user(i), "", "  ")
 	}
-	var hits atomic.Int64
+	var hits, spans atomic.Int64
 	reply := func(w http.ResponseWriter, b []byte) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
@@ -59,6 +61,16 @@ func main() {
 	}
 	log.Fatal(http.ListenAndServe(addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		if path == "/v1/traces" { // an OTLP collector that only counts
+			b, _ := io.ReadAll(r.Body)
+			spans.Add(int64(bytes.Count(b, []byte(`"startTimeUnixNano"`))))
+			reply(w, []byte("{}"))
+			return
+		}
+		if path == "/spans" {
+			fmt.Fprint(w, spans.Load())
+			return
+		}
 		if path != "/hits" {
 			hits.Add(1)
 		}

@@ -132,6 +132,9 @@ pub struct Upstream {
     pub proxy: Option<Host> = .None,
 }
 
+/// Where spans go, as OTLP over HTTP.
+pub struct Telemetry { pub host: u32, pub path: str, pub headers: Vec<Pair>, pub service: str }
+
 pub struct Schema {
     pub types: Vec<Type>,
     pub type_at: Map<str, u32>,
@@ -140,6 +143,7 @@ pub struct Schema {
     pub server: Server,
     pub upstream: Upstream,
     pub hosts: Vec<Host>,
+    pub telemetry: Option<Telemetry>,
     pub https: Vec<Http>,
     pub exprs: Vec<Template>,
     /// `__schema` and `__type`.

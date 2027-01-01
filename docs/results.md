@@ -32,6 +32,23 @@ How to read this:
 - Memory is at the end of each case and includes the cases before it with the same configuration.
 - One machine, a local network and a small mock. Real upstream latency would hide most of these differences.
 
+### Cost of tracing
+
+Measured the same way on 31 December 2026, one build against another of this server.
+
+| Case | Before tracing | Tracing, `@telemetry` off | `@telemetry` on |
+|---|---|---|---|
+| N+1 | 54,459 | 53,905 | 53,797 |
+| N+1, 300 different queries | 46,537 | 47,142 | 43,092 |
+| `posts` | 70,644 | 70,089 | 69,745 |
+| `greet` | 82,636 | 82,626 | 80,728 |
+| N+1 without `dedupe`, 1 connection | 3,041 | 3,017 | 2,945 |
+| N+1 with `batchKey` | 18,389 | 17,500 | 17,484 |
+
+- **The server that runs in the first place gets up to 4% less**, also when both are the same binary (`batchKey`: 17,343 and 18,057). The first column was always in second place. After swapping the places the `batchKey` gap swapped too. So with telemetry off there is no cost that this method can see. In the tables above, ours had the first place, so this bias works against us.
+- With telemetry on, the clearest cost is 8% with 300 different queries, and about 7% more CPU without `dedupe`. Memory roughly doubles under full load (53 MB against 25 MB for N+1), because of waiting spans.
+- No spans were lost: 161,007 requests for `greet` in two seconds gave 161,007 spans at the mock collector.
+
 ## Correctness
 
 **Tailcall's own tests.** `tests/conformance/execution.ts` runs the 296 cases of the fork at `9bany/tailcall` against both servers. 162 requests reached both:
@@ -56,6 +73,8 @@ Of the cases that got no request: 90 use features we do not have yet, 52 have no
 
 - `tests/hostile.py`: broken and endless requests, recursive and huge queries, and upstreams that lie, hang, or send garbage. No crash, no hang, 72 MB at the end.
 - `tests/sharing.ts`: 137,867 overlapping requests from 100 clients, with failing upstreams and clients that leave early. No wrong answer.
+
+- `tests/leak.py`: an earlier build had a bug here. With `dedupe` and forwarded headers, a crafted body could pass for another client's request and get that client's answer. It is fixed, and this test covers it.
 
 This is testing, not a security review.
 

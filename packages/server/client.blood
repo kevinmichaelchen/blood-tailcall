@@ -113,7 +113,11 @@ priv fn Reactor.request(mut r: Reactor, s: schema.Schema, i: u32) -> bool needs 
     let route: u8 = if head.method is .Post && path == s.server.graphql_path { 1 } else if head.method is .Get && path == s.server.status_path { 2 } else { 0 }
     let body: Vec<u8> = []
     let headers: Vec<engine.Pair> = []
+    let baton = Baton { trace: Trace {}, state: "", baggage: "" }
     if route == 1 {
+        let rx = std.mem.replace(mut r.clients[at].rx, std.bytes.Bytes.new())
+        baton = r.baton(rx.view_of(), head)
+        r.clients[at].rx = rx
         if head.chunked { body = r.clients[at].body.view_of().to_vec() } else { body = r.clients[at].rx.view_of()[end..total].to_vec() }
         for name in r.wanted {
             let span = http.header(r.clients[at].rx.view_of(), head, name) catch { _ => continue }
@@ -128,37 +132,46 @@ priv fn Reactor.request(mut r: Reactor, s: schema.Schema, i: u32) -> bool needs 
     r.clients[at].continued = false
     r.clients[at].state = .Waiting
     match route {
-        1 => r.graphql(s, i, move body, move headers),
+        1 => r.graphql(s, i, move body, move headers, move baton),
         2 => { let out = std.bytes.Bytes.new(); out.push_str("{\"message\": \"ready\"}"); r.respond(s, i, 200, "application/json", out) }
         _ => r.respond(s, i, 404, "", std.bytes.Bytes.new()),
     }
     false
 }
 
-priv fn Reactor.graphql(mut r: Reactor, s: schema.Schema, i: u32, move body: Vec<u8>, move headers: Vec<engine.Pair>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Reactor.graphql(mut r: Reactor, s: schema.Schema, i: u32, move body: Vec<u8>, move headers: Vec<engine.Pair>, move baton: Baton) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let gen = r.clients[i.to_u64()].gen
     let id: Vec<u8> = []
     push_part(mut id, body)
     for h in headers { push_part(mut id, h.name); push_part(mut id, h.value) }
+    // Upstreams see the baggage, so only requests with the same may share a call. The trace is left
+    // out: it differs for every request and changes no answer.
+    push_part(mut id, baton.baggage)
+    let trace = baton.trace
     let key = std.Vec.into_str_lossy(move id)
-    if r.sharing.lookup(key) is .Some(j) { r.jobs[j.to_u64()].clients.push((i, gen)); return }
+    if r.sharing.lookup(key) is .Some(j) { r.jobs[j.to_u64()].clients.push(Guest { client: i, gen, trace }); return }
 
     let parsed: Option<tape.Doc> = try { .Some(tape.Doc.parse(move body)?) } catch { _ => .None }
     let out = std.bytes.Bytes.new()
     let .Some(doc) = move parsed else {
         engine.push_problems(mut out, [engine.Problem { msg: "The request body is not valid JSON.", pos: .None }])
+        r.ended_request(s, trace, Origin {}, 400, 1, ("", ""))
         r.respond(s, i, 400, "application/json", out)
         return
     }
     match move r.engine.start(s, doc, move headers) {
-        .Refused(problems) => { engine.push_problems(mut out, problems); r.respond(s, i, 200, "application/json", out) }
+        .Refused(problems) => { r.ended_request(s, trace, Origin {}, 200, problems.len(), ("", "")); engine.push_problems(mut out, problems); r.respond(s, i, 200, "application/json", out) }
         .Run(run) => {
             let j = r.jobs.len().to_u32()
             if !r.free_jobs.is_empty() { j = r.free_jobs.pop() ?? 0 } else { r.jobs.push(Job { run: engine.Run.none() }) }
             let at = j.to_u64()
             let limit = if s.server.timeout_ms > 0 { s.server.timeout_ms } else { r.limits.request_ms }
             r.jobs[at].deadline = r.now + limit
-            r.jobs[at].clients = [(i, gen)]
+            r.jobs[at].clients = [Guest { client: i, gen, trace }]
+            r.jobs[at].trace = trace
+            let Baton { state, baggage, .. } = move baton
+            r.jobs[at].state = state
+            r.jobs[at].baggage = baggage
             let share = !run.done() && r.engine.shareable(run)
             r.jobs[at].run = run
             r.jobs[at].live = true

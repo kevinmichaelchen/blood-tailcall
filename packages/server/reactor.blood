@@ -44,12 +44,19 @@ struct Client {
     deadline: u64 = 0,
 }
 
+@derive(Copy)
+struct Guest { client: u32, gen: u32, trace: Trace }
+
 /// An execution, and the clients that wait for it.
 struct Job {
     run: engine.Run,
     live: bool = false,
     gen: u32 = 0,
-    clients: Vec<(u32, u32)> = [],
+    /// The first one started it, and its trace is the one that upstream calls belong to.
+    clients: Vec<Guest> = [],
+    trace: Trace = Trace {},
+    state: str = "",
+    baggage: str = "",
     key: Option<str> = .None,
     /// Other loops may wait for the result.
     owner: bool = false,
@@ -57,7 +64,7 @@ struct Job {
 }
 
 @derive(Copy)
-struct Waiter { job: u32, gen: u32, call: u32 }
+struct Waiter { job: u32, gen: u32, call: u32, trace: Trace, since: i64 }
 
 /// An upstream request, which may be waiting for a connection.
 struct Fetch {
@@ -74,6 +81,12 @@ struct Fetch {
     tries: u64 = 0,
     retried: bool = false,
     conn: u32 = NONE,
+    http: u32 = 0,
+    trace: Trace = Trace {},
+    /// The call in another loop that gave the reply.
+    origin: Origin = Origin {},
+    /// For an export, the number of spans in it.
+    spans: u64 = 0,
     deadline: u64 = 0,
 }
 
@@ -135,6 +148,16 @@ struct Reactor {
     closed: u64 = 0,
     date: http.DateCache = http.DateCache.new(),
     scratch: std.bytes.Bytes,
+    ids: std.rand.Rng,
+    export: bool = false,
+    /// Finished spans that wait for the next export.
+    spans: std.bytes.Bytes,
+    span_count: u64 = 0,
+    export_at: u64 = 0,
+    exporting: bool = false,
+    sent: u64 = 0,
+    lost: u64 = 0,
+    trouble: str = "",
 }
 
 /// A token is 1 bit of kind, 31 bits of generation and 32 bits of index.
@@ -223,28 +246,36 @@ fn Reactor.proceed(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net
 fn Reactor.complete(mut r: Reactor, s: schema.Schema, j: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let out = std.mem.replace(mut r.scratch, std.bytes.Bytes.new())
     out.clear()
-    r.engine.write(s, r.jobs[j.to_u64()].run, mut out)
-    r.hand_out(s, j, out)
+    let errors = r.engine.write(s, r.jobs[j.to_u64()].run, mut out)
+    r.hand_out(s, j, out, errors, Origin {})
     if out.cap() > 4_194_304 { out = std.bytes.Bytes.new() }
     r.scratch = out
 }
 
 /// Ends an execution with an answer, which may come from another loop.
-fn Reactor.hand_out(mut r: Reactor, s: schema.Schema, j: u32, out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+fn Reactor.hand_out(mut r: Reactor, s: schema.Schema, j: u32, out: std.bytes.Bytes, errors: u64, origin: Origin) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let at = j.to_u64()
     let run = std.mem.replace(mut r.jobs[at].run, engine.Run.none())
+    let trace = r.jobs[at].trace
+    if r.export {
+        let label = r.engine.label(run)
+        for i in 0..r.jobs[at].clients.len() {
+            let from = if i > 0 && origin.trace is .None { Origin { trace: .Some(trace) } } else { origin }
+            r.ended_request(s, r.jobs[at].clients[i].trace, from, 200, errors, label)
+        }
+    }
     r.engine.finish(mut run)
     r.jobs[at].live = false
     r.jobs[at].gen += 1
     let clients = std.mem.replace(mut r.jobs[at].clients, [])
     if std.mem.replace(mut r.jobs[at].key, .None) is .Some(k) {
         let _ = r.sharing.remove(k)
-        if std.mem.replace(mut r.jobs[at].owner, false) { r.told.push(Told { key: "q$k", result: Result { status: 200, body: out.view_of().to_vec(), why: "" } }) }
+        if std.mem.replace(mut r.jobs[at].owner, false) { r.told.push(Told { key: "q$k", result: Result { status: 200, body: out.view_of().to_vec(), why: "", trace, errors } }) }
     }
     r.free_jobs.push(j)
-    for (c, gen) in clients {
-        let k = c.to_u64()
-        if r.clients[k].gen == gen && r.clients[k].state is .Waiting { r.respond(s, c, 200, "application/json", out) }
+    for c in clients {
+        let k = c.client.to_u64()
+        if r.clients[k].gen == c.gen && r.clients[k].state is .Waiting { r.respond(s, c.client, 200, "application/json", out) }
     }
 }
 

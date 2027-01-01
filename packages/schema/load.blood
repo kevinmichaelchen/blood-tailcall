@@ -8,6 +8,7 @@ struct Loader {
     server: Server = Server {},
     upstream: Upstream = Upstream {},
     hosts: Vec<Host> = [],
+    telemetry: Option<Telemetry> = .None,
     https: Vec<Http> = [],
     exprs: Vec<Template> = [],
     faults: Vec<Fault> = [],
@@ -53,13 +54,17 @@ pub fn load(files: Vec<File>) -> Schema needs { std.sys.Env } fails { Invalid } 
             match d.name {
                 "server" => l.read_server(d),
                 "upstream" => l.read_upstream(d),
-                "link" | "telemetry" => l.fault("@${d.name} is not supported yet"),
+                // Read below, because it can refer to variables of any @server.
+                "telemetry" => (),
+                "link" => l.fault("@${d.name} is not supported yet"),
                 _ => l.fault("unknown directive @${d.name}"),
             }
             l.out()
             l.out()
         }
     }
+
+    for s in schemas { for d in s.directives { if d.name == "telemetry" { l.in("schema"); l.in("@telemetry"); l.read_telemetry(d); l.out(); l.out() } } }
 
     defs = merge(mut l, move defs)
     for d in defs { l.declare(d) }
@@ -96,8 +101,8 @@ pub fn load(files: Vec<File>) -> Schema needs { std.sys.Env } fails { Invalid } 
     if l.faults.len() > 0 { fail Invalid { faults: l.faults } }
     let .Some(q) = query else { fail Invalid { faults: l.faults } }
     let meta = l.meta_fields()
-    let Loader { types, type_at, server, upstream, hosts, https, exprs, warnings, .. } = move l
-    Schema { types, type_at, query: q, mutation, server, upstream, hosts, https, exprs, meta, warnings }
+    let Loader { types, type_at, server, upstream, hosts, telemetry, https, exprs, warnings, .. } = move l
+    Schema { types, type_at, query: q, mutation, server, upstream, hosts, telemetry, https, exprs, meta, warnings }
 }
 
 /// Joins `extend type` and types split over several files.

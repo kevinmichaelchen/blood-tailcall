@@ -31,11 +31,16 @@ A client that relied on an `ID` arriving as a number will notice the change.
 - Tailcall merges the `batchKey` calls of different clients into one. We merge within one query only, so a busy batched endpoint gets **more** calls from us (2 per query, against about 0.25).
 - Batch items with a null key get null and are not asked for. Tailcall sends an empty `id=`.
 
+## Tracing
+
+- `traceparent`, `tracestate` and `baggage` are always passed on. Tailcall 1.6.14 sends `traceparent` only with `@telemetry`, and never `baggage`.
+- `@telemetry` exports traces over OTLP/HTTP, not gRPC, and no metrics or logs. Port 4317 is refused. See [telemetry.md](telemetry.md).
+
 ## Not supported yet
 
 These stop the start with an error that names the directive or option:
 
-- `@grpc`, `@graphQL`, `@call`, `@js`, `@link`, `@modify`, `@omit`, `@addField`, `@cache`, `@protected`, `@telemetry`, and the other directives under "Later" in [research.md](research.md)
+- `@grpc`, `@graphQL`, `@call`, `@js`, `@link`, `@modify`, `@omit`, `@addField`, `@cache`, `@protected`, and the other directives under "Later" in [research.md](research.md)
 - Interfaces and unions
 - `https://` upstreams
 - `batchKey` on requests with a body, or with more than one query parameter per key

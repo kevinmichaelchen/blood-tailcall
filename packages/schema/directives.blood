@@ -174,6 +174,61 @@ fn Loader.read_upstream(mut l: Loader, d: gql.Directive) {
 }
 
 /// Splits an `http://` address into its host and the rest, which is empty or starts with `/` or `?`.
+/// `@telemetry(export: {otlp: {url, headers}})`. Tailcall sends OTLP over gRPC, this server over HTTP.
+fn Loader.read_telemetry(mut l: Loader, d: gql.Directive) needs { std.sys.Env } {
+    let none = Scope { parent: 0, args: [] }
+    for a in d.args {
+        if a.name != "export" {
+            if a.name == "requestHeaders" { if a.value != (gql.Value.List { items: [] }) { l.unsupported(a) } } else { l.fault("unknown option '${a.name}'") }
+            continue
+        }
+        for e in object(a.value) {
+            if e.name != "otlp" {
+                if e.name == "stdout" || e.name == "prometheus" || e.name == "apollo" { l.fault("export.${e.name} is not supported yet, only export.otlp") }
+                else { l.fault("unknown option 'export.${e.name}'") }
+                continue
+            }
+            l.in("export")
+            l.in("otlp")
+            let url = ""
+            let headers: Vec<Pair> = []
+            for f in object(e.value) {
+                let inner = gql.Arg { name: f.name.clone(), value: f.value.clone(), pos: a.pos }
+                match f.name {
+                    "url" => url = l.fixed(l_text(f.value), none),
+                    "headers" => for (key, value, _) in move l.pairs(inner, "") {
+                        let text = l.fixed(value, none)
+                        if !header_name(key) || framing(key) || !header_value(text) { l.fault("header '$key' is not allowed") }
+                        headers.push(Pair { key, value: text })
+                    },
+                    _ => l.fault("unknown option '${f.name}'"),
+                }
+            }
+            if url == "" { l.fault("url is required") }
+            else if l.split_url(url) is .Some((host, rest)) {
+                if host.port == 4317 { l.fault("port 4317 is for OTLP over gRPC, which is not supported. Use the HTTP port of the collector, usually http://${host.dial}:4318") }
+                let at = l.hosts.find_index({ x => x == host }) ?? l.hosts.len()
+                if at == l.hosts.len() { l.hosts.push(host) }
+                let base = rest
+                while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+                let path = url_literal(if base.ends_with("/v1/traces") { base } else { "$base/v1/traces" })
+                l.telemetry = .Some(Telemetry { host: at.to_u32(), path, headers, service: std.sys.Env.var("OTEL_SERVICE_NAME") ?? "tailcall" })
+            }
+            l.out()
+            l.out()
+        }
+    }
+}
+
+priv fn l_text(v: gql.Value) -> str { if v is .Str(text) { text.clone() } else { "" } }
+
+/// Text that may refer to `vars` and `env`, but not to a request.
+priv fn Loader.fixed(mut l: Loader, text: str, none: Scope) -> str needs { std.sys.Env } {
+    let t = l.template(text, .Text, none, false)
+    if !t.is_const() { l.fault("'$text' must not depend on a request") }
+    t.text()
+}
+
 fn Loader.split_url(mut l: Loader, url: str) -> Option<(Host, str)> {
     if url.starts_with("https://") { l.fault("https:// is not supported yet"); return .None }
     if !url.starts_with("http://") { l.fault("'$url' is not an absolute http:// address"); return .None }

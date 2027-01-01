@@ -11,12 +11,13 @@ blood build cli.main --release -o ./blood-tailcall
 ./blood-tailcall start server.graphql types.graphql
 ```
 
-Supported: `@server`, `@upstream`, `@http` (with `batchKey` and `dedupe`), `@expr`, queries, mutations, introspection. Anything else stops the start with an error that names it.
+Supported: `@server`, `@upstream`, `@http` (with `batchKey` and `dedupe`), `@expr`, `@telemetry` (traces over OTLP/HTTP), W3C trace context and baggage, queries, mutations, introspection. Anything else stops the start with an error that names it.
 
 | Document | Holds |
 |---|---|
 | [docs/results.md](docs/results.md) | Speed, correctness, and what Blood made hard |
 | [docs/differences.md](docs/differences.md) | Where it departs from Tailcall 1.6.14, and what is missing |
+| [docs/telemetry.md](docs/telemetry.md) | Trace context, export, and how shared calls are traced |
 | [docs/plan.md](docs/plan.md) | Design |
 | [docs/research.md](docs/research.md) | What Tailcall did, what Blood offers |
 
@@ -29,6 +30,7 @@ blood test
 python3 tests/hostile.py ./blood-tailcall
 bun tests/sharing.ts $PWD/blood-tailcall
 python3 tests/leak.py ./blood-tailcall
+bun tests/tracing.ts $PWD/blood-tailcall
 bun tests/conformance/execution.ts $PWD/blood-tailcall $TAILCALL $SOURCE
 bun tests/conformance/config.ts $PWD/blood-tailcall $TAILCALL CONFIG_DIRECTORY
 (cd bench/mock && go build -o mock .) && python3 bench/run.py ./blood-tailcall $TAILCALL $OHA

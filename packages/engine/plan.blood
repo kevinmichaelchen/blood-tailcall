@@ -39,6 +39,7 @@ pub struct Pending { pub step: u32, pub args: Vec<gql.Arg>, pub defs: Vec<schema
 
 pub struct Plan {
     pub kind: gql.OpKind,
+    pub name: str,
     /// Step 0 is the operation itself.
     pub steps: Vec<Step>,
     pub fixed: Vec<tape.Doc>,
@@ -145,7 +146,7 @@ priv fn note(list: Vec<gql.Directive>, mut out: Vec<str>) {
 pub fn plan_operation(s: schema.Schema, q: gql.Query, at: u64, vars: tape.Doc, limits: Limits) -> Plan fails { Problem } {
     let op = q.ops[at]
     let root = if op.kind is .Mutation { s.mutation ?? s.query } else { s.query }
-    let out = Plan { kind: op.kind, steps: [], fixed: [], pending: [], shareable: op.kind is .Query }
+    let out = Plan { kind: op.kind, name: (op.name ?? "").clone(), steps: [], fixed: [], pending: [], shareable: op.kind is .Query }
     let none = gql.Pos { line: 0, col: 0 }
     out.steps.push(Step { key: "", label: "", name: "", owner: root, ty: schema.Ty { base: root, wrap: gql.Wrap {} }, shape: .Object, source: .Group, pos: none })
     let c = Collector { left: limits.steps, at: Map.new() }

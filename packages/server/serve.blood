@@ -6,7 +6,7 @@ pub struct Trouble { pub why: str }
 priv const NAMES_AGE_S: i64 = 30
 
 /// Serves until the process ends.
-pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } fails { Trouble } {
+pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Trouble } {
     let name = if s.server.hostname == "localhost" { "127.0.0.1" } else { s.server.hostname.clone() }
     let addr = std.sys.SocketAddr.parse_ip(name, s.server.port) catch { _ => fail Trouble { why: "'${s.server.hostname}' is not an address to listen on" } }
     let listener = match move (try std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })) {
@@ -24,6 +24,8 @@ pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.s
     let mail: Vec<std.sync.Channel<Parcel>> = Vec.new_linear<std.sync.Channel<Parcel>>()
     for _ in 0..count { mail.push_linear(std.sync.Channel.unbounded<Parcel>()) }
     let flights: std.sync.Mutex<Map<str, Vec<Place>>> = std.sync.Mutex.new(Map.new())
+    // How many spans were lost since exports last worked.
+    let losing = std.sync.Atomic.new(0u64)
     let load = std.Vec.zeroed_atomic_u64(count)
     let wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
     let polls = std.sync.Channel.unbounded<(u64, std.sys.Poller)>()
@@ -42,7 +44,7 @@ pub fn serve(s: schema.Schema, limits: Limits, ready: |u16| -> ()) needs { std.s
             let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
             jobs.push(fork { keep_names(s, table, version) })
             for _ in 0..count {
-                jobs.push(fork { if (try polls.recv()) is .Ok((me, poll)) { run_loop(s, limits, me, inbox[me], load[me], table, version, flights, mail, wake, poll) } })
+                jobs.push(fork { if (try polls.recv()) is .Ok((me, poll)) { run_loop(s, limits, me, inbox[me], load[me], table, version, flights, mail, wake, losing, poll) } })
             }
             accept_all(listener, limits, inbox, load, wake)
             for j in move jobs { j.join_ok() }
@@ -111,19 +113,20 @@ priv fn accept_all(listener: std.os.Fd, limits: Limits, inbox: Vec<std.sync.Chan
     }
 }
 
-priv fn run_loop(s: schema.Schema, limits: Limits, me: u64, inbox: std.sync.Channel<i32>, load: std.sync.Atomic<u64>, shared: std.sync.Mutex<Vec<Vec<std.sys.SocketAddr>>>, version: std.sync.Atomic<u64>, flights: std.sync.Mutex<Map<str, Vec<Place>>>, mail: Vec<std.sync.Channel<Parcel>>, wake: Vec<std.sys.Waker>, move poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn run_loop(s: schema.Schema, limits: Limits, me: u64, inbox: std.sync.Channel<i32>, load: std.sync.Atomic<u64>, shared: std.sync.Mutex<Vec<Vec<std.sys.SocketAddr>>>, version: std.sync.Atomic<u64>, flights: std.sync.Mutex<Map<str, Vec<Place>>>, mail: Vec<std.sync.Channel<Parcel>>, wake: Vec<std.sys.Waker>, losing: std.sync.Atomic<u64>, move poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let hosts: Vec<Host> = []
     for _ in s.hosts { hosts.push(Host { queue: std.VecDeque.new() }) }
     let r = Reactor {
         poll, engine: engine.Engine.new(s, limits.engine, limits.query), limits: limits.clone(), sharing: Map.new(), flying: Map.new(), hosts,
         finished: std.VecDeque.new(), wanted: wanted_headers(s), scratch: std.bytes.Bytes.new(),
+        ids: std.rand.seeded(seed(me)), export: s.telemetry is .Some(_), spans: std.bytes.Bytes.new(),
     }
     let seen: u64 = 0
     let swept: u64 = 0
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     while true {
         // Deadlines only need checking while something is open.
-        let busy = r.clients.len() > r.free_clients.len() || r.ups.len() > r.free_ups.len()
+        let busy = r.clients.len() > r.free_clients.len() || r.ups.len() > r.free_ups.len() || r.span_count > 0
         let _ = std.sys.Poll.wait(mut r.poll, mut events, if busy { .Some(200_000_000) } else { .None }) catch { _ => 0 }
         r.tick()
         let latest = version.load(.Acquire)
@@ -145,13 +148,24 @@ priv fn run_loop(s: schema.Schema, limits: Limits, me: u64, inbox: std.sync.Chan
         }
         if r.now >= swept + 200 { swept = r.now; r.sweep(s); r.settle(s) }
         r.trade(s, me.to_u32(), flights, mail, wake)
+        if r.export { r.export_spans(s); if r.lost > 0 || r.sent > 0 { r.report(losing) } }
         if r.closed > 0 { let _ = load.fetch_sub(r.closed, .Relaxed); r.closed = 0 }
     }
 }
 
+/// Trace ids must differ between loops and between servers. They are not secrets.
+priv fn seed(me: u64) -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let out: u64 = std.sys.Clock.wall().ns.to_u64() ^ (me << 56)
+    let some = std.sys.Random.bytes(8) catch { _ => [] }
+    for b in some { out = (out << 8 | out >> 56) ^ b.to_u64() }
+    out
+}
+
 /// The headers that templates use, and the ones that are passed on.
 priv fn wanted_headers(s: schema.Schema) -> Vec<str> {
-    let out = s.upstream.allowed_headers.clone()
+    // The trace context travels on its own, and would keep requests from sharing work here.
+    let out: Vec<str> = []
+    for name in s.upstream.allowed_headers { if !carried(name) { out.push(name.clone()) } }
     for h in s.https {
         note(h.path, mut out)
         for p in h.query { note(p.value, mut out) }

@@ -2,9 +2,11 @@
 namespace server
 
 /// Starts an upstream request, or joins an identical one that is on its way.
-fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoing) needs { std.sys.Net, std.sys.Poll } {
+fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoing) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let h = s.https[c.http.to_u64()]
-    let waiter = Waiter { job: j, gen: r.jobs[j.to_u64()].gen, call: c.id }
+    let job = j.to_u64()
+    let trace = r.child(r.jobs[job].trace)
+    let waiter = Waiter { job: j, gen: r.jobs[job].gen, call: c.id, trace: r.jobs[job].trace, since: trace.start }
     let get = h.method == "GET" && c.body is .None
     let key: Option<str> = .None
     if h.dedupe && get {
@@ -12,12 +14,12 @@ fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoi
         id.push_u32_le(h.host)
         push_part(mut id, c.headers)
         push_part(mut id, c.target)
+        push_part(mut id, r.jobs[job].baggage)
         let name = std.Vec.into_str_lossy(move id)
         if r.flying.lookup(name) is .Some(f) { r.fetches[f.to_u64()].waiters.push(waiter); return }
         key = .Some(name)
     }
-    let f = r.fetches.len().to_u32()
-    if !r.free_fetches.is_empty() { f = r.free_fetches.pop() ?? 0 } else { r.fetches.push(Fetch { tx: std.bytes.Bytes.new() }) }
+    let f = r.new_fetch()
     let at = f.to_u64()
     if key is .Some(k) { r.flying.insert(k.clone(), f) }
     let host = s.hosts[h.host.to_u64()]
@@ -33,6 +35,7 @@ fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoi
     if !has_header(c.headers, "user-agent") { tx.push_str("user-agent: "); tx.push_str(s.upstream.user_agent); tx.push_str("\r\n") }
     if !has_header(c.headers, "accept") { tx.push_str("accept: */*\r\n") }
     tx.push_bytes(c.headers)
+    push_baton(mut tx, c.headers, trace, r.jobs[job].state, r.jobs[job].baggage)
     if c.body is .Some(b) {
         if !has_header(c.headers, "content-type") { tx.push_str("content-type: application/json\r\n") }
         tx.push_str("content-length: ")
@@ -50,13 +53,23 @@ fn Reactor.fetch(mut r: Reactor, s: schema.Schema, j: u32, move c: engine.Outgoi
     r.fetches[at].tries = 0
     r.fetches[at].retried = false
     r.fetches[at].conn = NONE
+    r.fetches[at].http = c.http
+    r.fetches[at].trace = trace
+    r.fetches[at].origin = Origin {}
     r.fetches[at].deadline = r.now + s.upstream.timeout_s * 1000
     if r.fetches[at].key is .Some(k) { r.asks.push(Ask { key: "u$k", op: false, slot: f, gen: r.fetches[at].gen }); return }
     r.hosts[h.host.to_u64()].queue.push_back(f)
     r.pump(s, h.host)
 }
 
-priv fn has_header(lines: [u8], name: str) -> bool {
+/// An empty place for an upstream request.
+fn Reactor.new_fetch(mut r: Reactor) -> u32 {
+    if !r.free_fetches.is_empty() { return r.free_fetches.pop() ?? 0 }
+    r.fetches.push(Fetch { tx: std.bytes.Bytes.new() })
+    r.fetches.len().to_u32() - 1
+}
+
+fn has_header(lines: [u8], name: str) -> bool {
     let at: u64 = 0
     while at < lines.len() {
         let end = at
@@ -68,7 +81,7 @@ priv fn has_header(lines: [u8], name: str) -> bool {
 }
 
 /// Gives waiting requests a connection, as far as the limits allow.
-fn Reactor.pump(mut r: Reactor, s: schema.Schema, h: u32) needs { std.sys.Net, std.sys.Poll } {
+fn Reactor.pump(mut r: Reactor, s: schema.Schema, h: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let at = h.to_u64()
     while !r.hosts[at].queue.is_empty() {
         if !r.hosts[at].idle.is_empty() {
@@ -96,7 +109,7 @@ priv fn Reactor.next_in_line(mut r: Reactor, host: u64) -> Option<u32> {
     .None
 }
 
-priv fn Reactor.connect(mut r: Reactor, s: schema.Schema, h: u32, f: u32) needs { std.sys.Net, std.sys.Poll } {
+priv fn Reactor.connect(mut r: Reactor, s: schema.Schema, h: u32, f: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let at = h.to_u64()
     let n = r.hosts[at].addrs.len()
     while r.fetches[f.to_u64()].tries < n {
@@ -120,10 +133,10 @@ priv fn Reactor.connect(mut r: Reactor, s: schema.Schema, h: u32, f: u32) needs 
         if ready { r.send(s, u) }
         return
     }
-    r.fail(f, if n == 0 { "The upstream address could not be found." } else { "The upstream could not be reached." })
+    r.fail(s, f, if n == 0 { "The upstream address could not be found." } else { "The upstream could not be reached." })
 }
 
-fn Reactor.connected(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll } {
+fn Reactor.connected(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let k = u.to_u64()
     if !dial_done(r.ups[k].raw) { r.refused(s, u); return }
     r.hosts[r.ups[k].host.to_u64()].good = r.ups[k].addr
@@ -132,7 +145,7 @@ fn Reactor.connected(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.N
 }
 
 /// A connection that could not be made. Tries the next address of the host.
-fn Reactor.refused(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll } {
+fn Reactor.refused(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let f = r.ups[u.to_u64()].fetch
     let h = r.ups[u.to_u64()].host
     r.drop_up(u)
@@ -144,7 +157,7 @@ fn Reactor.refused(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net
     r.pump(s, h)
 }
 
-fn Reactor.drop_up(mut r: Reactor, u: u32) needs { std.sys.Net, std.sys.Poll } {
+fn Reactor.drop_up(mut r: Reactor, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let k = u.to_u64()
     if r.ups[k].state is .Free { return }
     std.sys.Poll.deregister(mut r.poll, r.ups[k].raw) catch { _ => () }
@@ -157,9 +170,12 @@ fn Reactor.drop_up(mut r: Reactor, u: u32) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Takes a request off the books and hands its outcome to everyone who waits for it.
-fn Reactor.settle_fetch(mut r: Reactor, f: u32, move outcome: Outcome) {
+fn Reactor.settle_fetch(mut r: Reactor, s: schema.Schema, f: u32, move outcome: Outcome) needs { std.sys.Clock } {
     let at = f.to_u64()
     if !r.fetches[at].live { return }
+    let (status, why): (u16, str) = match outcome { .Reply { status, .. } => (status, ""), .Failed(why) => (0, why.clone()) }
+    let export = r.fetches[at].spans > 0
+    if export { r.exported(f, status, why) } else if r.export { r.ended_fetch(s, f, status, why) }
     r.fetches[at].live = false
     r.fetches[at].gen += 1
     r.fetches[at].conn = NONE
@@ -167,30 +183,30 @@ fn Reactor.settle_fetch(mut r: Reactor, f: u32, move outcome: Outcome) {
         let _ = r.flying.remove(k)
         if std.mem.replace(mut r.fetches[at].owner, false) {
             let result = match outcome {
-                .Reply { status, body } => Result { status, body: body.clone(), why: "" },
-                .Failed(why) => Result { status: 0, body: [], why: why.clone() },
+                .Reply { status, body } => Result { status, body: body.clone(), why: "", trace: r.fetches[at].trace, errors: 0 },
+                .Failed(why) => Result { status: 0, body: [], why: why.clone(), trace: r.fetches[at].trace, errors: 0 },
             }
             r.told.push(Told { key: "u$k", result })
         }
     }
     if r.fetches[at].tx.cap() > 1_048_576 { r.fetches[at].tx = std.bytes.Bytes.new() }
-    r.finished.push_back(Finished { waiters: std.mem.replace(mut r.fetches[at].waiters, []), outcome })
+    if !export { r.finished.push_back(Finished { waiters: std.mem.replace(mut r.fetches[at].waiters, []), outcome }) }
     r.free_fetches.push(f)
 }
 
-priv fn Reactor.fail(mut r: Reactor, f: u32, why: str) { r.settle_fetch(f, .Failed { why: why.clone() }) }
+priv fn Reactor.fail(mut r: Reactor, s: schema.Schema, f: u32, why: str) needs { std.sys.Clock } { r.settle_fetch(s, f, .Failed { why: why.clone() }) }
 
 /// Gives up on a request, and on its connection, which may still be used by the upstream.
-fn Reactor.abandon(mut r: Reactor, s: schema.Schema, f: u32, why: str) needs { std.sys.Net, std.sys.Poll } {
+fn Reactor.abandon(mut r: Reactor, s: schema.Schema, f: u32, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let u = r.fetches[f.to_u64()].conn
     let h = r.fetches[f.to_u64()].host
     if u != NONE { r.drop_up(u) }
-    r.fail(f, why)
+    r.fail(s, f, why)
     r.pump(s, h)
 }
 
 /// The connection failed in the middle of a request.
-priv fn Reactor.broken(mut r: Reactor, s: schema.Schema, u: u32, why: str) needs { std.sys.Net, std.sys.Poll } {
+priv fn Reactor.broken(mut r: Reactor, s: schema.Schema, u: u32, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let k = u.to_u64()
     let f = r.ups[k].fetch
     let h = r.ups[k].host
@@ -204,12 +220,12 @@ priv fn Reactor.broken(mut r: Reactor, s: schema.Schema, u: u32, why: str) needs
             r.fetches[at].retried = true
             r.fetches[at].conn = NONE
             r.hosts[h.to_u64()].queue.push_front(f)
-        } else { r.fail(f, why) }
+        } else { r.fail(s, f, why) }
     }
     r.pump(s, h)
 }
 
-fn Reactor.send(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll } {
+fn Reactor.send(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let k = u.to_u64()
     if !(r.ups[k].state is .Busy) { return }
     let f = r.ups[k].fetch.to_u64()
@@ -224,7 +240,7 @@ fn Reactor.send(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, s
 
 priv const MAX_REPLY_HEAD: u64 = 65_536
 
-fn Reactor.receive(mut r: Reactor, s: schema.Schema, u: u32, hangup: bool) needs { std.sys.Net, std.sys.Poll } {
+fn Reactor.receive(mut r: Reactor, s: schema.Schema, u: u32, hangup: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let k = u.to_u64()
     let gen = r.ups[k].gen
     while true {
@@ -245,7 +261,7 @@ fn Reactor.receive(mut r: Reactor, s: schema.Schema, u: u32, hangup: bool) needs
 }
 
 /// Looks at what has arrived. Finishes the request once the reply is complete.
-priv fn Reactor.progress(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll } {
+priv fn Reactor.progress(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let k = u.to_u64()
     while r.ups[k].head is .None {
         let scan = r.ups[k].scan
@@ -307,7 +323,7 @@ priv fn cut_out(mut b: std.bytes.Bytes, at: u64, n: u64) {
     b.truncate(at + rest)
 }
 
-priv fn Reactor.reply_ended(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll } {
+priv fn Reactor.reply_ended(mut r: Reactor, s: schema.Schema, u: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let k = u.to_u64()
     if r.ups[k].head is .Some(head) {
         if head.framing is .UntilClose {
@@ -320,12 +336,12 @@ priv fn Reactor.reply_ended(mut r: Reactor, s: schema.Schema, u: u32) needs { st
 }
 
 /// Hands over a complete reply and frees the connection for the next request.
-priv fn Reactor.replied(mut r: Reactor, s: schema.Schema, u: u32, status: u16, move body: Vec<u8>, clean: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn Reactor.replied(mut r: Reactor, s: schema.Schema, u: u32, status: u16, move body: Vec<u8>, clean: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let k = u.to_u64()
     let f = r.ups[k].fetch
     let h = r.ups[k].host
     let sent = r.ups[k].sent >= r.fetches[f.to_u64()].tx.len()
-    r.settle_fetch(f, .Reply { status, body })
+    r.settle_fetch(s, f, .Reply { status, body })
     if r.ups[k].keep && clean && sent && r.hosts[h.to_u64()].idle.len() < s.upstream.max_idle {
         r.ups[k].state = .Idle
         r.ups[k].fetch = NONE

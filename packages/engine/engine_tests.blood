@@ -62,7 +62,7 @@ priv fn serve(s: schema.Schema, mut e: Engine, body: str, table: [(str, str)], m
             e.reply(s, mut run, c.id, move reply)
         }
     }
-    e.write(s, run, mut out)
+    let _ = e.write(s, run, mut out)
     e.finish(mut run)
     out.to_str() ?? ""
 }
