@@ -1,0 +1,283 @@
+namespace script
+
+priv fn engine(text: str) -> Engine fails { Failed } {
+    Engine.new([File { name: "test.js", text: text.clone() }], Limits { now_ms: 1_700_000_000_000.0 })?
+}
+
+/// The result, or the reason of the failure after "! ".
+priv fn said(mut e: Engine, name: str, arg: str) -> str {
+    try { e.call(name, arg)? ?? "none" } catch { Failed { why } => "! $why" }
+}
+priv fn said_json(mut e: Engine, name: str, arg: str) -> str {
+    try { e.call_json(name, arg)? } catch { Failed { why } => "! $why" }
+}
+
+const SAMPLES: str = """
+function name(val) { let json = JSON.parse(val); return JSON.stringify(json.name.toUpperCase()) }
+function onResponse(data) { const body = JSON.parse(data); body.name += " - Changed by JS"; return JSON.stringify(body) }
+function onRequest({request}) {
+  if (request.uri.path.endsWith("/hello")) {
+    return { response: { status: 200, headers: { "Content-Type": "application/json" }, body: JSON.stringify("hello world") } }
+  } else if (request.uri.path.endsWith("/hi")) {
+    request.uri.path = "/bye"
+    console.log({request})
+    return {request}
+  } else {
+    return {request}
+  }
+}
+"""
+
+test "the scripts of Tailcall's own tests" {
+    let e = engine(SAMPLES)?
+    assert said(mut e, "name", r#"{"id":1,"name":"Leanne Graham"}"#) == "\"LEANNE GRAHAM\""
+    assert said(mut e, "onResponse", r#"{"id":1,"name":"Ann"}"#) == r#"{"id":1,"name":"Ann - Changed by JS"}"#
+    assert said_json(mut e, "onRequest", r#"{"request":{"uri":{"path":"/hello"}}}"#) == r#"{"response":{"status":200,"headers":{"Content-Type":"application/json"},"body":"\"hello world\""}}"#
+    assert said_json(mut e, "onRequest", r#"{"request":{"uri":{"path":"/hi"},"method":"GET"}}"#) == r#"{"request":{"uri":{"path":"/bye"},"method":"GET"}}"#
+    assert e.take_logs() == [r#"{"request":{"uri":{"path":"/bye"},"method":"GET"}}"#]
+    assert e.take_logs() == []
+}
+
+test "what Tailcall 1.6.14 does with names, results and state" {
+    let e = engine("""
+let n = 0; var v = 0; let jobs = 0
+const lexical = () => "x"
+var variable = () => "x"
+function count() { n++; v++; return n + ":" + v }
+function undef() {}
+function nul() { return null }
+function num() { return 5 }
+function same(x) { return x }
+function boom() { throw new TypeError("boom") }
+function strict() { try { undeclared = 1; return "sloppy" } catch (e) { return e.name + typeof this } }
+function job() { Promise.resolve().then(() => { jobs++ }); return "jobs " + jobs }
+async function later() { throw 1 }
+function log() { console.log("a", { b: 1 }, undefined, 2); console.error("e"); console.warn([1]); return "" }
+function odd() { return Object.getOwnPropertyNames(globalThis).filter(k => /Web|Shared|Atomics|process|require|fetch|setTimeout/.test(k)).join() }
+function now() { return String(Date.now() - 1700000000000 < 60000 && new Date().getUTCFullYear()) }
+""")?
+    assert e.has("count") && e.has("variable") && !e.has("lexical") && !e.has("n") && !e.has("nope")
+    assert said(mut e, "count", "") == "1:1"
+    assert said(mut e, "count", "") == "2:2"
+    assert said(mut e, "undef", "") == "none" && said(mut e, "nul", "") == "none"
+    assert said(mut e, "num", "") == "! the function returned something other than a string"
+    assert said(mut e, "boom", "") == "! TypeError: boom"
+    assert said(mut e, "lexical", "") == "! lexical is not a function"
+    assert said(mut e, "strict", "") == "ReferenceErrorundefined"
+    assert said(mut e, "job", "") == "jobs 0" && said(mut e, "job", "") == "jobs 0"
+    assert said(mut e, "later", "") == "! the function returned something other than a string"
+    assert said(mut e, "same", "é🚀\n\0") == "é🚀\n\0"
+    assert said(mut e, "odd", "") == ""
+    assert said(mut e, "now", "") == "2023"
+    assert said_json(mut e, "undef", "1") == "null"
+    assert said_json(mut e, "num", "null") == "5"
+    assert said_json(mut e, "same", r#"{"a":[1.5,"\ud83d\ude80",null,true]}"#) == r#"{"a":[1.5,"🚀",null,true]}"#
+    assert said_json(mut e, "same", "{").starts_with("! JSON.parse")
+    assert said(mut e, "log", "") == ""
+    assert e.take_logs() == [r#""a" {"b":1}  2"#, "\"e\"", "[1]"]
+}
+
+test "ordinary modern code" {
+    let e = engine(r#"
+class P { #n; static k = 2; constructor(n) { this.#n = n } get n() { return this.#n * P.k } toString() { return `P${this.n}` } }
+class Q extends P { constructor() { super(4) } }
+function all() {
+  const { a, b: { c = 5 } = {}, ...rest } = { a: 1, x: 9, y: 8 }
+  const sum = (...xs) => xs.reduce((s, x) => s + x, 0)
+  const log = []
+  for (const [k, v] of Object.entries(rest)) log.push(k + v)
+  outer: for (let i = 0; i < 3; i++) for (;;) { if (i == 1) break outer; continue outer }
+  const gen = function* () { yield 1; yield* [2, 3] }
+  let caught
+  try { null.x } catch (e) { caught = e instanceof TypeError } finally { log.push("f") }
+  const m = new Map([["k", { z: 1 }]])
+  let n = null
+  n ??= 7
+  const fs = []
+  for (let i = 0; i < 3; i++) fs.push(() => i)
+  return JSON.stringify([`${new Q()}`, a, c, sum(1, 2, ...[3, 4]), log, [...gen()], caught, m.get("q")?.z ?? "none", n,
+    new Set([3, 3, 4]).size, fs.map(f => f()), "a-b-c".replaceAll("-", "+"), "2024-05-06".match(/(?<y>\d+)-(\d+)/).groups.y,
+    "x1y22".replace(/\d+/g, d => `<${d}>`), [3, 1, 2].toSorted().at(-1), new Date(0).toISOString(), Date.UTC(2024, 1, 29),
+    Math.max(...[1, 5]), [1, [2, [3]]].flat(Infinity), Object.fromEntries([["q", 1]]), parseInt("12px"), (1.255).toFixed(1),
+    "ß".toUpperCase(), "abc".padStart(5, "*"), encodeURIComponent("é&"), [1, 2, 3, 4].findLast(x => x % 2), 2n ** 64n + "",
+    typeof Symbol(), 0.1 + 0.2, [10, 9, 1].sort(), " x ".trim(), "a,b".split(","), JSON.stringify({ u: undefined, d: [undefined] }),
+    Object.groupBy([1, 2, 3], x => (x % 2 ? "odd" : "even")), isNaN("x"), [..."🚀é"].length])
+}"#)?
+    assert said(mut e, "all", "") == r#"["P8",1,5,10,["x9","y8","f"],[1,2,3],true,"none",7,2,[0,1,2],"a+b+c","2024","x<1>y<22>",3,"1970-01-01T00:00:00.000Z",1709164800000,5,[1,2,3],{"q":1},12,"1.3","SS","**abc","%C3%A9%26",3,"18446744073709551616","symbol",0.30000000000000004,[1,10,9],"x",["a","b"],"{\"d\":[null]}",{"odd":[1,3],"even":[2]},true,2]"#
+}
+
+test "files share one scope, and errors name what is wrong" {
+    let files: Vec<File> = [File { name: "a.js", text: "let base = 1; function a() { return String(base) }" }, File { name: "b.js", text: "base++; function b() { return a() }" }]
+    let e = Engine.new(files, Limits {})?
+    assert said(mut e, "b", "") == "2"
+    for (text, want) in [("function (", "SyntaxError"), ("nope()", "ReferenceError: nope is not defined"), ("throw new Error('no')", "Error: no")] {
+        let got = try { let _ = engine(text)?; "" } catch { Failed { why } => why }
+        assert got.contains(want)
+    }
+    let slow = try { let _ = Engine.new([File { name: "a.js", text: "for(;;){}" }], Limits { load_ms: 20 })?; "" } catch { Failed { why } => why }
+    assert slow == "stopped after 20 ms"
+}
+
+/// Each takes the input "x".
+const HOSTILE: str = r#"
+const ok = () => "ok"
+var H = {
+  loop() { for (;;) {} },
+  loopCatch() { for (;;) { try { for (;;) {} } catch (e) {} finally { continue } } },
+  recurse() { const f = () => f() + 1; f() },
+  recurseCatch() { const f = () => { try { f() } catch (e) { f() } }; f() },
+  toStr() { const o = { toString() { return "" + this } }; return "" + o },
+  proxyGet() { new Proxy({}, { get(t, k, r) { return r[k] } }).x },
+  sortRec() { const f = () => [2, 1].sort(f); f() },
+  replaceRec() { const f = () => "a".replace(/a/, f); f() },
+  regex1() { /^(a+)+$/.test("a".repeat(40) + "b") },
+  regex2() { /(x+x+)+y/.test("x".repeat(5000)) },
+  regex3() { /^(?:a|a)*?b$/.test("a".repeat(100000)) },
+  regex4() { new RegExp("(".repeat(50000) + ")".repeat(50000)).test("a") },
+  regex5() { new RegExp("(?:a?){1000}".repeat(50) + "b").test("a".repeat(2000)) },
+  strings() { let s = "x"; for (;;) s += s },
+  strings2() { let s = "x"; const a = []; for (;;) { s += "yyyyyyyyyyyyyyyy"; a.push(s.split("").join("-")) } },
+  arrays() { const a = []; for (;;) a.push({ a: 1 }) },
+  fill() { new Array(1e9).fill(0) },
+  from() { Array.from({ length: 4294967295 }, (_, i) => i) },
+  repeat() { "x".repeat(2 ** 29) },
+  pad() { "x".padEnd(2 ** 30, "ab") },
+  buffers() { const a = []; for (;;) a.push(new Uint8Array(1 << 20).fill(1)) },
+  map() { const m = new Map(); for (let i = 0; ; i++) m.set("k" + i, i) },
+  closures() { let f = () => 0; for (;;) { const g = f; f = () => g } },
+  big() { let x = 3n; for (;;) x = x * x },
+  bigText() { (3n ** 1000000n).toString() },
+  parseDeep() { JSON.parse("[".repeat(1000000) + "]".repeat(1000000)) },
+  writeDeep() { let a = []; for (let i = 0; i < 200000; i++) a = [a]; JSON.stringify(a) },
+  writeHook() { let a = []; for (let i = 0; i < 3000; i++) a = [a]; JSON.stringify(a, (k, v) => v) },
+  writeWide() { let a = [1]; for (let i = 0; i < 40; i++) a = [a, a]; JSON.stringify(a) },
+  joinWide() { let a = [1]; for (let i = 0; i < 40; i++) a = [a, a]; return String(a) },
+  flat() { let a = []; for (let i = 0; i < 200000; i++) a = [a]; a.flat(Infinity) },
+  protos() { let o = {}; for (let i = 0; i < 300000; i++) o = Object.create(o); o.zz },
+  bound() { let f = () => 1; for (let i = 0; i < 100000; i++) f = f.bind(null); f() },
+  proxies() { let p = {}; for (let i = 0; i < 100000; i++) p = new Proxy(p, {}); p.x },
+  joinLoop() { const a = new Array(100000).fill("a".repeat(100)); for (;;) a.join(",") },
+  includesLoop() { const a = new Array(300000).fill(1); for (;;) a.includes(2) },
+  indexOfLong() { Array.prototype.indexOf.call({ length: 2 ** 53 - 1 }, 3) },
+  sparse() { const a = []; a[4294967294] = 1; a.reverse() },
+  spread() { Math.max(...new Array(3000000).fill(1)) },
+  generator() { function* g() { yield* g() } [...g()] },
+  jobs() { const f = () => Promise.resolve().then(f); for (;;) f() },
+  logs() { for (;;) console.log("x".repeat(1000)) },
+  throwLoop() { throw { toString() { for (;;) {} } } },
+  throwDeep() { let a = []; for (let i = 0; i < 100000; i++) a = [a]; throw a },
+  toJson() { return { toJSON() { for (;;) {} } } },
+  cycle() { const a = []; a[0] = a; return a },
+  props() { const o = {}; for (let i = 0; ; i++) o["p" + i] = i },
+  symbols() { for (let i = 0; ; i++) Symbol.for("s" + i) },
+  names() { for (let i = 0; ; i++) globalThis["g" + i] = i },
+}
+var run = ({ name }) => H[name]()
+var ping = x => x
+function names() { return Object.keys(H).join() }
+"#
+
+test "nothing hangs, traps or spoils the engine" {
+    let e = engine(HOSTILE)?
+    for name in said(mut e, "names", "").split(",") {
+        let from = std.perf.now_ns()
+        let got = said_json(mut e, "run", "{\"name\":\"$name\"}")
+        let ms = (std.perf.now_ns() - from) / 1_000_000
+        // A test build is several times slower than a release, and the machine may be busy.
+        if ms > 400 { dbg((name.clone(), ms, got.clone())) }
+        assert ms < 1000
+        assert name == "regex4" || name == "cycle" || (got.starts_with("! ") && got.len() > 2) || got == "null"
+        assert said(mut e, "ping", name) == name
+        let _ = e.take_logs()
+    }
+}
+
+test "scripts that keep too much start again" {
+    let text = "var keep = []; let n = 0; function hoard() { n++; for (;;) keep.push(n) } function count() { n++; return String(n) }"
+    let e = Engine.new([File { name: "test.js", text }], Limits { time_ms: 20_000, steps: 1_000_000_000 })?
+    assert said(mut e, "count", "") == "1"
+    assert said(mut e, "hoard", "") == "! stopped at the memory limit of 33554432 bytes"
+    assert said(mut e, "count", "") == "1"
+    assert said(mut e, "count", "") == "2"
+}
+
+test "the console is bounded" {
+    let e = engine("function log(n) { for (let i = 0; i < n; i++) console.log('x'.repeat(98)); return '' }")?
+    for _ in 0..20 { let _ = said(mut e, "log", "100") }
+    assert e.take_logs().len() == 655
+    let _ = said(mut e, "log", "3")
+    assert e.take_logs().len() == 3
+}
+
+const LEAVES: [str; 21] = ["null", "true", "false", "-0", "1e999", "-1.5e-7", "9007199254740993", "0", "42", "\"\"", "\"a\"", "\"\\u0000\"", "\"\\ud800\""
+    "\"__proto__\"", "\"🚀é\"", "\"\\\"\\\\\"", "\"length\"", "{\"length\":5}", "[", "01", "nul"]
+const KEYS: [str; 6] = ["a", "__proto__", "toJSON", "constructor", "1", ""]
+
+/// JSON, now and then broken.
+priv fn noise(mut r: std.rand.Rng, depth: u64, mut out: std.bytes.Bytes) {
+    let kind = r.below(if depth > 6 { 3 } else { 8 })
+    if kind < 3 {
+        // The last three are not JSON, and rare enough to let most of the big ones through.
+        out.push_str(LEAVES[r.below(if r.below(20) == 0 { 21 } else { 18 })])
+        return
+    }
+    let list = kind < 5
+    out.push_byte(if list { '[' } else { '{' })
+    for i in 0..r.below(5) {
+        if i > 0 { out.push_byte(',') }
+        if !list { out.push_str("\"${KEYS[r.below(6)]}\":") }
+        noise(mut r, depth + 1, mut out)
+    }
+    out.push_byte(if list { ']' } else { '}' })
+}
+
+test "random input" (seed: u64) {
+    let e = engine(r#"
+function same(x) { return x }
+function poke(x) {
+  const walk = v => (v && typeof v == "object" ? Object.entries(v).map(([k, w]) => k + walk(w)).sort().join("|") : `${v}`)
+  const copy = structuredClone_(x)
+  return { text: walk(x), copy, hit: /(\w+)\s*$/.exec(JSON.stringify(x) ?? "")?.[1] }
+}
+function structuredClone_(x) { return Array.isArray(x) ? [...x] : x && typeof x == "object" ? { ...x } : x }
+"#)?
+    let r = std.rand.seeded(seed)
+    for _ in 0..300 {
+        let b = std.bytes.Bytes.new()
+        noise(mut r, 0, mut b)
+        let text = b.to_str() ?? ""
+        let once = said_json(mut e, "same", text)
+        // What comes out is JSON, and the same again.
+        if !once.starts_with("! ") { assert said_json(mut e, "same", once) == once }
+        let _ = said_json(mut e, "poke", text)
+        assert said(mut e, "same", text) == text
+    }
+}
+
+test "huge and deep input" {
+    let e = engine("function same(x) { return x } function size(x) { return String(x.length) }")?
+    assert said(mut e, "size", "x".repeat(8_000_000)) == "8000000"
+    assert said(mut e, "size", "x".repeat(200_000_000)).starts_with("! ")
+    for n in [100u64, 10_000, 1_000_000] {
+        let _ = said_json(mut e, "same", "${"[".repeat(n)}${"]".repeat(n)}")
+        let _ = said_json(mut e, "same", "{\"a\":".repeat(n))
+    }
+    assert said(mut e, "size", "abc") == "3"
+}
+
+test "memory does not grow with calls" {
+    let e = engine("$SAMPLES function boom(x) { throw new Error(x) } async function later() { await null }")?
+    let after: Vec<u64> = []
+    for round in 0u64..3 {
+        for i in 0u64..3000 {
+            let _ = said(mut e, "name", "{\"name\":\"n$round-$i\"}")
+            let _ = said(mut e, "boom", "b$round-$i")
+            let _ = said_json(mut e, "onRequest", "{\"request\":{\"uri\":{\"path\":\"/$round-$i/hi\"},\"k$round-$i\":1}}")
+            let _ = said(mut e, "later", "")
+            let _ = e.take_logs()
+        }
+        e.js.vm.gc_collect()
+        after.push(e.js.vm.memory_used)
+    }
+    assert after[2] < after[0] + 50_000
+}

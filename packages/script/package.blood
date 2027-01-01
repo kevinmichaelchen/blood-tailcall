@@ -1,0 +1,6 @@
+/// The JavaScript engine is BloodJS: pure Blood, MIT, and granted nothing here.
+Package {
+    name: "script", version: "0.1.0", src: ".", caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "bloodjs", source: .Git { url: "https://github.com/bona-sh/bloodjs.git", rev: "5dfa1de8b85a3568bec0acc02cc0057b03ea8fe9" }, caps: [] }]
+}

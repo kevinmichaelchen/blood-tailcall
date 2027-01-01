@@ -1,0 +1,197 @@
+namespace script
+
+// Runs the functions behind @js, onRequest and onResponseBody. One event loop owns one Engine.
+
+pub struct File { pub name: str, pub text: str }
+
+@derive(Copy)
+pub struct Limits {
+    /// Of one call. An empty loop takes about 2.5 ms for a million.
+    pub steps: u64 = 20_000_000,
+    /// Bytes of everything the scripts hold. At this limit the process was seen to take four times as much, and the engine
+    /// keeps its tables afterwards.
+    pub memory: u64 = 33_554_432,
+    /// Milliseconds of one call, by the clock.
+    pub time_ms: u64 = 50,
+    /// The same for the top level of all files together, which runs once.
+    pub load_ms: u64 = 2_000,
+    /// Bytes of the console that wait for take_logs. Further lines are dropped.
+    pub logs: u64 = 65_536,
+    /// Date starts here, in milliseconds since 1970, and runs on by itself. This package may not read the clock.
+    pub now_ms: f64 = 0.0,
+    /// Of Math.random and of the hash tables. Use a secret random number, or a reply can be made to fill one bucket.
+    pub seed: u64 = 1,
+}
+
+/// The message of the error, or which limit was hit.
+pub struct Failed { pub why: str }
+
+pub struct Engine {
+    priv js: bloodjs.SandboxHost,
+    priv files: Vec<File>,
+    priv limits: Limits,
+    /// When `limits.now_ms` was right.
+    priv set_at: u64,
+    /// The VM is full of what the scripts keep, and has to start again.
+    priv full: bool = false,
+}
+
+/// Tailcall's console has log and error, and writes each argument as JSON. The names deleted here share or hold memory
+/// in ways that one event loop has no use for.
+priv const PRELUDE: str = """
+(() => {
+  const put = console.log, json = JSON.stringify
+  const log = (...args) => {
+    let line = ""
+    for (let i = 0; i < args.length; i++) line += (i ? " " : "") + (json(args[i]) ?? "")
+    put(line)
+  }
+  globalThis.console = { log, error: (...args) => log(...args), warn: (...args) => log(...args) }
+  for (const name of ["WebAssembly", "SharedArrayBuffer", "Atomics"]) delete globalThis[name]
+})()
+"""
+
+/// Runs the top level of all files, in one global scope.
+pub fn Engine.new(files: Vec<File>, limits: Limits) -> Engine fails { Failed } {
+    let set_at = std.perf.now_ns()
+    Engine { js: start(files, limits, limits.now_ms)?, files: files.clone(), limits, set_at }
+}
+
+priv fn start(files: Vec<File>, limits: Limits, now_ms: f64) -> bloodjs.SandboxHost fails { Failed } {
+    let js = bloodjs.SandboxHost.new(bloodjs.SandboxOptions {
+        step_budget: 0, memory_limit: limits.memory, deadline_ms: limits.load_ms, max_call_depth: bloodjs.DEFAULT_CALL_DEPTH,
+    })
+    let key: [u8; 16] = [0; 16]
+    for i in 0u64..16 { key[i] = ((limits.seed >> ((i % 8) * 8)) & 255).to_u8() }
+    let vm = bloodjs.Vm.new_with_key(std.crypto.SipKey.from_bytes(key))
+    vm.memory_limit = limits.memory
+    vm.deadline_ms = limits.load_ms
+    js.vm = move vm
+    start_time(mut js.vm, limits.load_ms)
+    js.set_rng_seed(limits.seed)
+    js.vm.set_wall_clock(now_ms)
+    try {
+        let _ = js.vm.host_eval_script("prelude.js", PRELUDE)?
+        for f in files { let _ = js.vm.host_eval_script(f.name, f.text)? }
+    } catch { e => fail Failed { why: why(mut js.vm, e) } }
+    drop_jobs(mut js)
+    js.vm.step_budget = limits.steps
+    js.vm.deadline_ms = limits.time_ms
+    js
+}
+
+/// At most an hour, so that no number of milliseconds overflows.
+priv fn start_time(mut vm: bloodjs.Vm, ms: u64) {
+    vm.deadline_ns = std.perf.now_ns() + std.num.min(ms, 3_600_000) * 1_000_000
+}
+
+/// Corrects the clock that Date reads, which runs on by itself but not through a sleep of the machine.
+pub fn Engine.set_clock(mut e: Engine, now_ms: f64) {
+    e.limits.now_ms = now_ms
+    e.set_at = std.perf.now_ns()
+    e.js.vm.set_wall_clock(now_ms)
+}
+
+/// A function of the global object. As in Tailcall, `const f = () => ..` at the top level is not one.
+priv fn Engine.find(e: Engine, name: str) -> Option<u64> {
+    let .Some(id) = e.js.vm.str_intern.get_cloned(name) else { return .None }
+    let .Some(f) = e.js.vm.globals.get_cloned(id) else { return .None }
+    if bloodjs.is_fn(f) { .Some(f) } else { .None }
+}
+
+/// Is there a global function with this name?
+pub fn Engine.has(e: Engine, name: str) -> bool { e.find(name) is .Some(_) }
+
+/// Calls a function with one string. None stands for null and undefined, and anything else but a string fails.
+pub fn Engine.call(mut e: Engine, name: str, arg: str) -> Option<str> fails { Failed } {
+    e.run(name, arg, false)?
+}
+
+/// Calls a function with a value read from JSON. The result is JSON too, with "null" for undefined.
+pub fn Engine.call_json(mut e: Engine, name: str, arg_json: str) -> str fails { Failed } {
+    e.run(name, arg_json, true)? ?? "null"
+}
+
+/// What the scripts wrote to the console since the last time.
+pub fn Engine.take_logs(mut e: Engine) -> Vec<str> { e.js.vm.take_console() }
+
+priv fn Engine.run(mut e: Engine, name: str, arg: str, json: bool) -> Option<str> fails { Failed } {
+    if e.full { e.restart()? }
+    let .Some(f) = e.find(name) else { fail Failed { why: "$name is not a function" } }
+    e.js.vm.steps_used = 0
+    start_time(mut e.js.vm, e.limits.time_ms)
+    let r = try e.enter(f, arg, json)
+    e.tidy()
+    match r {
+        .Ok(s) => s,
+        .Err(x) => {
+            let told = why(mut e.js.vm, x)
+            if is_limit(x) { e.recover() }
+            fail Failed { why: if told.is_empty() { "the function threw a value without a text" } else { told } }
+        }
+    }
+}
+
+priv fn Engine.enter(mut e: Engine, f: u64, arg: str, json: bool) -> Option<str> fails { bloodjs.JsError } {
+    let a = if json { e.js.from_json(arg)? } else { e.js.make_str(arg)? }
+    let v = e.js.vm.call_val(f, bloodjs.VAL_UNDEFINED, [a])?
+    if json { return .Some(e.js.to_json(v)?) }
+    if v == bloodjs.VAL_UNDEFINED || v == bloodjs.VAL_NULL { return .None }
+    if !bloodjs.is_str(v) { fail bloodjs.js_type_err("the function returned something other than a string") }
+    .Some(e.js.vm.str_to_utf8_lossy(v))
+}
+
+/// Tailcall never runs the jobs of promises, so they are dropped here. `pump` does that when the time is already over.
+priv fn drop_jobs(mut js: bloodjs.SandboxHost) {
+    js.vm.deadline_ns = 1
+    // It always fails, because the time is over.
+    let _ = try js.pump()
+}
+
+priv fn Engine.tidy(mut e: Engine) {
+    drop_jobs(mut e.js)
+    let held: u64 = 0
+    for line in e.js.vm.console_out { held = std.u64.saturating_add(held, line.len()) }
+    if held > e.limits.logs {
+        let kept: Vec<str> = []
+        let room = e.limits.logs
+        for line in move e.js.vm.take_console() {
+            if line.len() > room { break }
+            room -= line.len()
+            kept.push(move line)
+        }
+        e.js.vm.console_out = kept
+    }
+}
+
+/// After a limit: free what the call left behind. If the scripts themselves keep much of the memory, a function that adds
+/// to it would fail for ever (an array doubles when it grows), so start again with fresh globals.
+priv fn Engine.recover(mut e: Engine) {
+    e.js.vm.gc_collect()
+    if e.js.vm.memory_used > e.limits.memory / 4 { e.full = true }
+}
+
+priv fn Engine.restart(mut e: Engine) fails { Failed } {
+    let passed = ((std.perf.now_ns() - e.set_at) / 1_000_000).to_f64()
+    let logs = e.take_logs()
+    e.js = start(e.files, e.limits, e.limits.now_ms + passed)?
+    e.js.vm.console_out = logs
+    e.full = false
+}
+
+priv fn is_limit(x: bloodjs.JsError) -> bool {
+    x is .StepBudgetExceeded { .. } | .TimeoutExceeded { .. } | .MemoryLimitExceeded { .. } | .StackOverflow { .. }
+}
+
+priv fn why(mut vm: bloodjs.Vm, x: bloodjs.JsError) -> str {
+    match x {
+        .Syntax { line, col, msg } => "SyntaxError: $msg ($line:$col)",
+        .Compile { msg } => msg.clone(),
+        .Runtime { msg } | .TypeErr { msg } | .BadBytecode { msg } => msg.strip_prefix("uncaught JS exception: ") ?? msg.clone(),
+        .StepBudgetExceeded { limit } => "stopped after $limit steps",
+        .TimeoutExceeded { limit_ms } => "stopped after $limit_ms ms",
+        .MemoryLimitExceeded { limit, .. } => "stopped at the memory limit of $limit bytes",
+        .StackOverflow { .. } => "RangeError: Maximum call stack size exceeded",
+        .JsThrow { val } => why(mut vm, vm.format_uncaught_throw(val)),
+    }
+}
