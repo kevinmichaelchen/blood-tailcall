@@ -1,0 +1,320 @@
+/// Checks a query against the schema, as the "Validation" chapter of the specification asks.
+namespace engine
+
+pub struct Problem { pub msg: str, pub pos: Option<gql.Pos> }
+
+struct Usage { name: str, ty: schema.Ty, has_default: bool, pos: gql.Pos }
+
+/// What one operation or fragment uses.
+struct Unit { usages: Vec<Usage> = [], spreads: Vec<str> = [] }
+
+struct Checker {
+    problems: Vec<Problem> = [],
+    unit: Unit = Unit {},
+}
+
+/// Enough to fix a query with, and few enough that a hostile one cannot ask for a large reply.
+priv const MAX_PROBLEMS: u64 = 50
+
+fn Checker.bad(mut c: Checker, msg: str, pos: gql.Pos) {
+    if c.problems.len() < MAX_PROBLEMS { c.problems.push(Problem { msg: msg.clone(), pos: .Some(pos) }) }
+}
+
+pub fn validate(s: schema.Schema, q: gql.Query) -> Vec<Problem> {
+    let c = Checker {}
+    let names: Set<str> = Set.new()
+    for op in q.ops {
+        if op.name is .Some(n) { if !names.insert(n.clone()) { c.bad("There can be only one operation named \"$n\".", op.pos) } }
+        else if q.ops.len() > 1 { c.bad("This anonymous operation must be the only defined operation.", op.pos) }
+    }
+    let frag_at: Map<str, u64> = Map.new()
+    let frag_units: Vec<Unit> = []
+    for f in q.frags {
+        if frag_at.contains(f.name) { c.bad("There can be only one fragment named \"${f.name}\".", f.pos) }
+        frag_at.insert(f.name.clone(), frag_units.len())
+        c.unit = Unit {}
+        c.directives(s, f.directives, false)
+        if c.condition(s, f.on, f.pos) is .Some(t) { c.selections(s, q, f.sels, t) }
+        frag_units.push(std.mem.replace(mut c.unit, Unit {}))
+    }
+    let used: Set<str> = Set.new()
+    for op in q.ops {
+        c.unit = Unit {}
+        let root: Option<u32> = match op.kind {
+            .Query => .Some(s.query),
+            .Mutation => s.mutation,
+            .Subscription => .None,
+        }
+        c.directives(s, op.directives, false)
+        if root is .Some(t) { c.selections(s, q, op.sels, t) }
+        else { c.bad("Schema is not configured to execute ${op.kind.word()} operation.", op.pos) }
+        // Every fragment the operation reaches, each once.
+        let reached: Set<str> = Set.new()
+        let todo = c.unit.spreads.clone()
+        let usages: Vec<Usage> = std.mem.replace(mut c.unit, Unit {}).usages
+        while !todo.is_empty() {
+            let name = todo.pop() ?? ""
+            let .Some(at) = frag_at.lookup(name) else { continue }
+            if !reached.insert(name.clone()) { continue }
+            let _ = used.insert(name)
+            for u in frag_units[at].usages { usages.push(u.clone()) }
+            for n in frag_units[at].spreads { todo.push(n.clone()) }
+        }
+        c.variables(s, op, usages)
+    }
+    for f in q.frags { if !used.contains(f.name) { c.bad("Fragment \"${f.name}\" is never used.", f.pos) } }
+    c.cycles(q, frag_at, frag_units)
+    c.problems
+}
+
+/// Finds fragments that reach themselves by removing, again and again, those that reach no other.
+fn Checker.cycles(mut c: Checker, q: gql.Query, at: Map<str, u64>, units: Vec<Unit>) {
+    let n = units.len()
+    let waiting: Vec<u64> = Vec.filled(n, 0u64)
+    let users: Vec<Vec<u64>> = Vec.filled(n, [])
+    for i in 0..n {
+        for name in units[i].spreads {
+            if at.lookup(name) is .Some(j) { waiting[i] += 1; users[j].push(i) }
+        }
+    }
+    let ready: Vec<u64> = []
+    for i in 0..n { if waiting[i] == 0 { ready.push(i) } }
+    let done: u64 = 0
+    while !ready.is_empty() {
+        let i = ready.pop() ?? 0
+        done += 1
+        for u in users[i] { waiting[u] -= 1; if waiting[u] == 0 { ready.push(u) } }
+    }
+    if done == n { return }
+    for i in 0..n {
+        if waiting[i] > 0 {
+                    let msg = "Cannot spread fragment \"${q.frags[i].name}\" within itself."
+            let pos = q.frags[i].pos
+            c.bad(msg, pos)
+            return
+        }
+    }
+}
+
+fn Checker.condition(mut c: Checker, s: schema.Schema, name: str, pos: gql.Pos) -> Option<u32> {
+    let .Some(t) = s.find(name) else { c.bad("Unknown type \"$name\".", pos); return .None }
+    if !(s.types[t.to_u64()].kind is .Object) {
+        c.bad("Fragment cannot condition on non composite type \"$name\".", pos)
+        return .None
+    }
+    .Some(t)
+}
+
+/// The definition of a field, with the fields every query type has.
+pub fn field_of(s: schema.Schema, t: u32, name: str) -> Option<view schema.Field> {
+    if t == s.query && s.server.introspection {
+        if name == "__schema" { return .Some(s.meta[0]) }
+        if name == "__type" { return .Some(s.meta[1]) }
+    }
+    s.types[t.to_u64()].field(name)
+}
+
+fn Checker.selections(mut c: Checker, s: schema.Schema, q: gql.Query, sels: u32, t: u32) {
+    for x in q.sets[sels.to_u64()] {
+        match x {
+            .Field(at) => {
+                let f = q.fields[at.to_u64()]
+                c.directives(s, f.directives, true)
+                if f.name == "__typename" {
+                    if !f.args.is_empty() { c.bad("Unknown argument \"${f.args[0].name}\" on field \"__typename\".", f.args[0].pos) }
+                    if !(f.sels == 0) { c.bad("Field \"__typename\" must not have a selection since type \"String!\" has no subfields.", f.pos) }
+                    continue
+                }
+                let .Some(def) = field_of(s, t, f.name) else {
+                    c.bad("Cannot query field \"${f.name}\" on type \"${s.types[t.to_u64()].name}\".", f.pos)
+                    continue
+                }
+                c.arguments(s, f.args, def.args, "field \"${s.types[t.to_u64()].name}.${f.name}\"", "Field \"${f.name}\"", f.pos)
+                let out = s.types[def.ty.base.to_u64()]
+                if out.kind is .Object {
+                    if (f.sels == 0) { c.bad("Field \"${f.name}\" of type \"${s.ty_text(def.ty)}\" must have a selection of subfields.", f.pos) }
+                    else { c.selections(s, q, f.sels, def.ty.base) }
+                } else if !(f.sels == 0) {
+                    c.bad("Field \"${f.name}\" must not have a selection since type \"${s.ty_text(def.ty)}\" has no subfields.", f.pos)
+                }
+            }
+            .Spread { name, directives, pos } => {
+                c.directives(s, directives, true)
+                let .Some(i) = q.frags.find_index({ f => f.name == name }) else { c.bad("Unknown fragment \"$name\".", pos); continue }
+                let on = q.frags[i].on.clone()
+                if s.find(on) is .Some(o) {
+                    if o != t && s.types[o.to_u64()].kind is .Object {
+                        c.bad("Fragment \"$name\" cannot be spread here as objects of type \"${s.types[t.to_u64()].name}\" can never be of type \"$on\".", pos)
+                    }
+                }
+                c.unit.spreads.push(name.clone())
+            }
+            .Inline { on, directives, sels, pos } => {
+                c.directives(s, directives, true)
+                let inner = t
+                if on is .Some(name) {
+                    let .Some(o) = c.condition(s, name, pos) else { continue }
+                    if o != t {
+                        c.bad("Fragment cannot be spread here as objects of type \"${s.types[t.to_u64()].name}\" can never be of type \"$name\".", pos)
+                    }
+                    inner = o
+                }
+                c.selections(s, q, sels, inner)
+            }
+        }
+    }
+}
+
+/// `@skip` and `@include` are the only directives a query can use, and only inside selections.
+fn Checker.directives(mut c: Checker, s: schema.Schema, list: Vec<gql.Directive>, selection: bool) {
+    for i in 0..list.len() {
+        let d = list[i]
+        if d.name != "skip" && d.name != "include" { c.bad("Unknown directive \"@${d.name}\".", d.pos); continue }
+        if !selection { c.bad("Directive \"@${d.name}\" may not be used here.", d.pos); continue }
+        for j in 0..i { if list[j].name == d.name { c.bad("The directive \"@${d.name}\" can only be used once at this location.", d.pos) } }
+        let ty = schema.Ty { base: s.find("Boolean") ?? 0, wrap: gql.Wrap { depth: 0, nonnull: 1 } }
+        let defs: Vec<schema.Input> = [schema.Input { name: "if", desc: .None, ty, default: .None }]
+        c.arguments(s, d.args, defs, "directive \"@${d.name}\"", "Directive \"@${d.name}\"", d.pos)
+    }
+}
+
+fn Checker.arguments(mut c: Checker, s: schema.Schema, args: Vec<gql.Arg>, defs: Vec<schema.Input>, place: str, owner: str, pos: gql.Pos) {
+    for i in 0..args.len() {
+        let a = args[i]
+        // Repeats are found against the first 1000 only, which keeps the check from being quadratic.
+        for j in 0..std.num.min(i, 1000) { if args[j].name == a.name { c.bad("There can be only one argument named \"${a.name}\".", a.pos); break } }
+        let .Some(k) = defs.find_index({ d => d.name == a.name }) else { c.bad("Unknown argument \"${a.name}\" on $place.", a.pos); continue }
+        c.value(s, a.value, defs[k].ty, defs[k].default is .Some(_), a.pos)
+    }
+    for d in defs {
+        if d.ty.wrap.required() && d.default is .None && gql.find_arg(args, d.name) is .None {
+            c.bad("$owner argument \"${d.name}\" of type \"${s.ty_text(d.ty)}\" is required, but it was not provided.", pos)
+        }
+    }
+}
+
+fn shown(v: gql.Value) -> str {
+    let o = std.bytes.Bytes.new()
+    schema.push_value(mut o, v)
+    let t = o.to_str() ?? ""
+    if t.len() > 60 { "${t[0..t.floor_char_boundary(60)]}..." } else { t }
+}
+
+fn fits_i32(text: str) -> bool {
+    let n = std.num.parse_i64(text) catch { _ => return false }
+    n >= -2147483648 && n <= 2147483647
+}
+
+fn Checker.value(mut c: Checker, s: schema.Schema, v: gql.Value, ty: schema.Ty, has_default: bool, pos: gql.Pos) {
+    if v is .Var(name) {
+        if c.unit.usages.len() < 20_000 { c.unit.usages.push(Usage { name: name.clone(), ty, has_default, pos }) }
+        return
+    }
+    if v is .Null {
+        if ty.wrap.required() { c.bad("Expected value of type \"${s.ty_text(ty)}\", found null.", pos) }
+        return
+    }
+    if ty.wrap.is_list() {
+        let item = schema.Ty { base: ty.base, wrap: ty.wrap.item() }
+        if v is .List(items) { for x in items { c.value(s, x, item, false, pos) } } else { c.value(s, v, item, false, pos) }
+        return
+    }
+    let t = s.types[ty.base.to_u64()]
+    let good = match t.kind {
+        .Enum => if v is .Enum(name) { t.values.find_index({ e => e.name == name }) is .Some(_) } else { false },
+        .Input => if v is .Object(fields) { c.object(s, fields, ty.base, pos); return } else { false },
+        .Object => false,
+        .Scalar => match t.scalar {
+            .Int => if v is .Int(text) { fits_i32(text) } else { false },
+            .Float => v is .Int(_) || v is .Float(_),
+            .Str => v is .Str(_),
+            .Bool => v is .Bool(_),
+            .Id => v is .Str(_) || v is .Int(_),
+            .Any => { c.inner_vars(v, ty, pos); return }
+        },
+    }
+    if !good { c.bad("Expected value of type \"${t.name}\", found ${shown(v)}.", pos) }
+}
+
+fn Checker.object(mut c: Checker, s: schema.Schema, fields: Vec<gql.ObjField>, ty: u32, pos: gql.Pos) {
+    for msg in object_problems(s, fields, ty) { c.bad(msg, pos) }
+    for f in fields {
+        let inputs = s.types[ty.to_u64()].inputs
+        if inputs.find_index({ d => d.name == f.name }) is .Some(k) { c.value(s, f.value, inputs[k].ty, inputs[k].default is .Some(_), pos) }
+    }
+}
+
+fn object_problems(s: schema.Schema, fields: Vec<gql.ObjField>, ty: u32) -> Vec<str> {
+    let t = s.types[ty.to_u64()]
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for f in fields {
+        if !seen.insert(f.name.clone()) { out.push("There can be only one input field named \"${f.name}\".") }
+        if t.inputs.find_index({ d => d.name == f.name }) is .None { out.push("Field \"${f.name}\" is not defined by type \"${t.name}\".") }
+    }
+    for d in t.inputs {
+        if d.ty.wrap.required() && d.default is .None && !seen.contains(d.name) {
+            out.push("Field \"${t.name}.${d.name}\" of required type \"${s.ty_text(d.ty)}\" was not provided.")
+        }
+    }
+    out
+}
+
+/// Variables inside a value of a custom scalar can have any type.
+fn Checker.inner_vars(mut c: Checker, v: gql.Value, ty: schema.Ty, pos: gql.Pos) {
+    match v {
+        .Var(name) => c.unit.usages.push(Usage { name: name.clone(), ty: schema.Ty { base: std.u32.MAX, wrap: gql.Wrap {} }, has_default: true, pos }),
+        .List(items) => for x in items { c.inner_vars(x, ty, pos) },
+        .Object(fields) => for f in fields { c.inner_vars(f.value, ty, pos) },
+        _ => (),
+    }
+}
+
+/// Whether a variable of type `v` can be used where `l` is expected.
+fn compatible(v: schema.Ty, l: schema.Ty) -> bool {
+    if l.base == std.u32.MAX { return true }
+    let a = v.wrap
+    let b = l.wrap
+    while true {
+        if b.required() && !a.required() { return false }
+        if b.is_list() != a.is_list() { return false }
+        if !a.is_list() { break }
+        a = a.item()
+        b = b.item()
+    }
+    v.base == l.base
+}
+
+fn Checker.variables(mut c: Checker, s: schema.Schema, op: gql.Operation, usages: Vec<Usage>) {
+    let who = if op.name is .Some(n) { " in operation \"$n\"" } else { "" }
+    let at: Map<str, u64> = Map.new()
+    let types: Vec<Option<schema.Ty>> = []
+    for i in 0..op.vars.len() {
+        let v = op.vars[i]
+        if at.contains(v.name) { c.bad("There can be only one variable named \"$$${v.name}\".", v.pos) }
+        at.insert(v.name.clone(), i)
+        c.directives(s, v.directives, false)
+        let ty: Option<schema.Ty> = .None
+        if s.find(v.ty.name) is .Some(base) {
+            if s.types[base.to_u64()].kind is .Object { c.bad("Variable \"$$${v.name}\" cannot be non-input type \"${v.ty.name}\".", v.ty.pos) }
+            else { ty = .Some(schema.Ty { base, wrap: v.ty.wrap }) }
+        } else { c.bad("Unknown type \"${v.ty.name}\".", v.ty.pos) }
+        if ty is .Some(t) && v.default is .Some(d) { c.value(s, d, t, false, v.pos) }
+        types.push(ty)
+    }
+    let used: Vec<bool> = Vec.filled(op.vars.len(), false)
+    for u in usages {
+        let .Some(i) = at.lookup(u.name) else { c.bad("Variable \"$$${u.name}\" is not defined$who.", u.pos); continue }
+        used[i] = true
+        let .Some(ty) = types[i] else { continue }
+        let want = u.ty
+        if want.base != std.u32.MAX && want.wrap.required() && !ty.wrap.required() {
+            let has = if op.vars[i].default is .Some(d) { !(d is .Null) } else { false }
+            if has || u.has_default { want = schema.Ty { base: want.base, wrap: want.wrap.nullable() } }
+        }
+        if !compatible(ty, want) {
+            c.bad("Variable \"$$${u.name}\" of type \"${s.ty_text(ty)}\" used in position expecting type \"${s.ty_text(u.ty)}\".", u.pos)
+        }
+    }
+    for i in 0..used.len() { if !used[i] { c.bad("Variable \"$$${op.vars[i].name}\" is never used$who.", op.vars[i].pos) } }
+}

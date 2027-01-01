@@ -1,0 +1,200 @@
+/// Turns templates into upstream requests.
+namespace engine
+
+pub struct Pair { pub name: str, pub value: str }
+
+@derive(Copy, Eq)
+enum Esc { None, Path, Query }
+
+/// What a template can refer to.
+struct Scope { args: view tape.Doc, parent: view tape.Doc, node: u32, headers: view Vec<Pair> }
+
+enum Rendered {
+    /// An address needs a value that is null, so there is nothing to ask for.
+    Nothing,
+    Refused { why: str },
+    Ready { target: Vec<u8>, headers: Vec<u8>, body: Option<Vec<u8>> },
+    /// One key of a batch. `before` and `after` are the other parameters.
+    Keyed { before: Vec<u8>, after: Vec<u8>, pair: Vec<u8>, key: str, headers: Vec<u8> },
+}
+
+/// Escapes what a client or an upstream supplied. Nothing that separates parts of an address
+/// gets through, so a value can never add a path segment or a parameter.
+fn push_encoded(mut out: Vec<u8>, s: [u8]) {
+    for b in s {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+            || b == ',' || b == ':' || b == '@' || b == '!' || b == '*' || b == '(' || b == ')' || b == '\''
+        if plain { out.push(b) } else { out.push('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+}
+
+/// Writes the text of a value. Gives false when there is none.
+fn push_text(mut out: Vec<u8>, d: tape.Doc, at: u32, esc: Esc) -> bool {
+    let n = d.nodes[at.to_u64()]
+    if n.kind is .Null { return false }
+    let raw = d.raw(at)
+    if n.escaped {
+        let text = tape.unescape(raw)
+        if esc is .None { out.append_copy(text) } else { push_encoded(mut out, text) }
+    } else if esc is .None { out.push_bytes(raw) } else { push_encoded(mut out, raw) }
+    true
+}
+
+priv fn push_expr(mut out: Vec<u8>, x: Scope, of: schema.Var, path: Vec<str>, how: schema.How, esc: Esc) -> bool {
+    if of is .Headers {
+        let .Some(i) = x.headers.find_index({ h => h.name == path[0] }) else {
+            if how is .Json || how is .JsonText { out.push_str("null") }
+            return false
+        }
+        let value = x.headers[i].value
+        if how is .Text { if esc is .None { out.push_str(value) } else { push_encoded(mut out, value) } }
+        else { push_json_string(mut out, value, !(how is .Quoted)) }
+        return true
+    }
+    let found: Option<u32> = if of is .Args { x.args.path(0, path) } else { x.parent.path(x.node, path) }
+    let d: view tape.Doc = if of is .Args { x.args } else { x.parent }
+    let .Some(at) = found else {
+        if how is .Json || how is .JsonText { out.push_str("null") }
+        return false
+    }
+    let kind = d.kind(at)
+    match how {
+        .Text => push_text(mut out, d, at, esc),
+        .Quoted => if kind is .Str { out.push_bytes(d.raw(at)); true }
+            else if kind is .Obj || kind is .Arr { push_json_string(mut out, d.raw(at), false); true }
+            else { push_text(mut out, d, at, .None) },
+        .Json => { out.push_bytes(d.json(at)); !(kind is .Null) }
+        .JsonText => {
+            let quote = kind is .Int || kind is .Float || kind is .True || kind is .False
+            if quote { out.push('"') }
+            out.push_bytes(d.json(at))
+            if quote { out.push('"') }
+            !(kind is .Null)
+        }
+    }
+}
+
+priv fn push_json_string(mut out: Vec<u8>, s: [u8], quotes: bool) {
+    let b = std.bytes.Bytes.new()
+    tape.push_escaped(mut b, s)
+    if quotes { out.push('"') }
+    out.push_bytes(b.view_of())
+    if quotes { out.push('"') }
+}
+
+/// Gives false when an expression had no value.
+fn push_template(mut out: Vec<u8>, t: schema.Template, x: Scope, esc: Esc) -> bool {
+    let whole = true
+    for s in t.segs {
+        match s {
+            .Lit(text) => out.push_str(text),
+            .Expr { of, path, how } => if !push_expr(mut out, x, of, path, how, esc) { whole = false },
+        }
+    }
+    whole
+}
+
+/// `.` and `..` segments would let a value climb to another address.
+priv fn climbs(path: [u8]) -> bool {
+    let start: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i == path.len() || path[i] == '/' {
+            let n = i - start
+            if (n == 1 && path[start] == '.') || (n == 2 && path[start] == '.' && path[start + 1] == '.') { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+/// Adds one parameter, or several for a list. `sep` is the text before the next one.
+priv fn push_param(mut out: Vec<u8>, p: schema.Param, x: Scope, mut first: bool) {
+    if p.value.segs.len() == 1 {
+        if p.value.segs[0] is .Expr { of, path, .. } {
+            if !(of is .Headers) {
+                let d: view tape.Doc = if of is .Args { x.args } else { x.parent }
+                let found: Option<u32> = if of is .Args { d.path(0, path) } else { d.path(x.node, path) }
+                if found is .Some(at) {
+                    if d.kind(at) is .Arr {
+                        let i = at + 1
+                        let end = d.nodes[at.to_u64()].next
+                        while i < end {
+                            next_param(mut out, p.key, mut first)
+                            out.push('=')
+                            let _ = push_text(mut out, d, i, .Query)
+                            i = d.nodes[i.to_u64()].next
+                        }
+                        return
+                    }
+                }
+            }
+        }
+    }
+    let value: Vec<u8> = []
+    let whole = push_template(mut value, p.value, x, .Query)
+    if value.is_empty() && p.skip_empty { return }
+    next_param(mut out, p.key, mut first)
+    if whole || !value.is_empty() { out.push('='); out.append_copy(value) }
+}
+
+priv fn next_param(mut out: Vec<u8>, key: str, mut first: bool) {
+    out.push(if first { '?' } else { '&' })
+    first = false
+    out.push_str(key)
+}
+
+fn render(h: schema.Http, x: Scope, forward: Vec<str>) -> Rendered {
+    let target: Vec<u8> = []
+    if !push_template(mut target, h.path, x, .Path) { return .Nothing }
+    if !h.path.is_const() && climbs(target) { return .Refused { why: "a value does not fit in the address" } }
+
+    let headers: Vec<u8> = []
+    for k in h.headers {
+        let value: Vec<u8> = []
+        let _ = push_template(mut value, k.value, x, .None)
+        if !schema.header_value(value) { return .Refused { why: "a value does not fit in the header '${k.key}'" } }
+        push_header(mut headers, k.key, value)
+    }
+    for k in x.headers {
+        if forward.contains(k.name) && h.headers.find_index({ o => o.key == k.name }) is .None { push_header(mut headers, k.name, k.value) }
+    }
+
+    let first = true
+    let keyed: u64 = if h.batch is .Some(b) { b.param } else { std.u64.MAX }
+    for i in 0..h.query.len() { if i < keyed { push_param(mut target, h.query[i], x, mut first) } }
+    if h.batch is .Some(b) {
+        let p = h.query[b.param]
+        if p.value.segs[0] is .Expr { path, .. } {
+            let .Some(at) = x.parent.path(x.node, path) else { return .Nothing }
+            let kind = x.parent.kind(at)
+            if kind is .Null { return .Nothing }
+            if kind is .Arr || kind is .Obj { return .Refused { why: "a batch key must be a single value" } }
+            let pair: Vec<u8> = []
+            pair.push_str(p.key)
+            pair.push('=')
+            let _ = push_text(mut pair, x.parent, at, .Query)
+            let key: Vec<u8> = []
+            let _ = push_text(mut key, x.parent, at, .None)
+            target.push(if first { '?' } else { '&' })
+            first = false
+            let after: Vec<u8> = []
+            for i in b.param + 1..h.query.len() { push_param(mut after, h.query[i], x, mut first) }
+            return .Keyed { before: target, after, pair, key: std.Vec.into_str_lossy(move key), headers }
+        }
+    }
+
+    let body: Option<Vec<u8>> = .None
+    if h.body is .Some(t) {
+        let text: Vec<u8> = []
+        let _ = push_template(mut text, t, x, .None)
+        body = .Some(text)
+    }
+    .Ready { target, headers, body }
+}
+
+priv fn push_header(mut out: Vec<u8>, name: str, value: [u8]) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_bytes(value)
+    out.push_str("\r\n")
+}

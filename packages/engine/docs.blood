@@ -1,0 +1,107 @@
+/// Documents and plans that several requests can use at once, counted by hand.
+namespace engine
+
+priv struct DocSlot {
+    doc: tape.Doc,
+    refs: u32,
+    /// Lists of nodes that batches picked out of the document.
+    many: Vec<u32> = [],
+}
+
+pub struct Docs { slots: Vec<DocSlot> = [], free: Vec<u32> = [] }
+
+/// A value: a node of a document.
+@derive(Copy, Eq)
+pub struct Ref { pub doc: u32, pub node: u32 }
+
+/// Takes a document, held once by the caller.
+pub fn Docs.add(mut d: Docs, move doc: tape.Doc) -> u32 {
+    if !d.free.is_empty() { let i = d.free.pop() ?? 0; d.slots[i.to_u64()] = DocSlot { doc, refs: 1 }; return i }
+    d.slots.push(DocSlot { doc, refs: 1 })
+    d.slots.len().to_u32() - 1
+}
+
+pub fn Docs.hold(mut d: Docs, i: u32) { d.slots[i.to_u64()].refs += 1 }
+
+pub fn Docs.release(mut d: Docs, i: u32) {
+    let at = i.to_u64()
+    d.slots[at].refs -= 1
+    if d.slots[at].refs == 0 { d.slots[at].doc = tape.Doc.new(); d.slots[at].many = []; d.free.push(i) }
+}
+
+@inline pub fn Docs.doc(d: Docs, i: u32) -> view tape.Doc { d.slots[i.to_u64()].doc }
+
+/// Keeps a list of nodes of document `i` and gives its position.
+fn Docs.add_many(mut d: Docs, i: u32, nodes: Vec<u32>) -> u32 {
+    let at = d.slots[i.to_u64()].many.len().to_u32()
+    d.slots[i.to_u64()].many.append_copy(nodes)
+    at
+}
+@inline fn Docs.many(d: Docs, i: u32, at: u32) -> u32 { d.slots[i.to_u64()].many[at.to_u64()] }
+
+/// Documents in use.
+pub fn Docs.live(d: Docs) -> u64 { d.slots.len() - d.free.len() }
+
+priv struct PlanSlot { plan: Plan, refs: u32 }
+pub struct Plans { slots: Vec<PlanSlot> = [], free: Vec<u32> = [] }
+
+pub fn Plans.add(mut p: Plans, move plan: Plan) -> u32 {
+    if !p.free.is_empty() { let i = p.free.pop() ?? 0; p.slots[i.to_u64()] = PlanSlot { plan, refs: 1 }; return i }
+    p.slots.push(PlanSlot { plan, refs: 1 })
+    p.slots.len().to_u32() - 1
+}
+
+pub fn Plans.hold(mut p: Plans, i: u32) { p.slots[i.to_u64()].refs += 1 }
+
+pub fn Plans.release(mut p: Plans, i: u32) {
+    let at = i.to_u64()
+    p.slots[at].refs -= 1
+    if p.slots[at].refs == 0 { p.slots[at].plan = Plan { kind: .Query, steps: [], fixed: [], pending: [], shareable: false }; p.free.push(i) }
+}
+
+@inline pub fn Plans.plan(p: Plans, i: u32) -> view Plan { p.slots[i.to_u64()].plan }
+
+/// What a field that is not read from its parent turned out to be.
+@derive(Copy, Eq)
+enum Link { Wait, Null, One { at: Ref }, Many { doc: u32, first: u32, count: u32 }, Failed { at: u32 } }
+
+/// Links by step and parent value. The keys are small numbers that the server assigns, so a
+/// fixed multiplier spreads them well enough.
+struct Links { keys: Vec<u64> = [], values: Vec<Link> = [], used: u64 = 0 }
+
+priv const EMPTY: u64 = 0xffff_ffff_ffff_ffff
+
+/// At most 2^14 steps and 2^18 documents, which `Limits` guarantees.
+@inline fn slot_of(step: u32, at: Ref) -> u64 { (step.to_u64() << 50) | (at.doc.to_u64() << 32) | at.node.to_u64() }
+
+@overflow(wrap)
+@inline priv fn Links.start(l: Links, key: u64) -> u64 {
+    let h = key * 0x9e37_79b9_7f4a_7c15
+    (h ^ (h >> 32)) & (l.keys.len() - 1)
+}
+
+fn Links.find(l: Links, key: u64) -> Option<Link> {
+    if l.keys.is_empty() { return .None }
+    let mask = l.keys.len() - 1
+    let i = l.start(key)
+    while l.keys[i] != EMPTY {
+        if l.keys[i] == key { return .Some(l.values[i]) }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
+fn Links.set(mut l: Links, key: u64, value: Link) {
+    if (l.used + 1) * 2 > l.keys.len() {
+        let size = std.num.max(l.keys.len() * 2, 16)
+        let old = Links { keys: std.mem.replace(mut l.keys, Vec.filled(size, EMPTY)), values: std.mem.replace(mut l.values, Vec.filled(size, Link.Wait)) }
+        l.used = 0
+        for i in 0..old.keys.len() { if old.keys[i] != EMPTY { l.set(old.keys[i], old.values[i]) } }
+    }
+    let mask = l.keys.len() - 1
+    let i = l.start(key)
+    while l.keys[i] != EMPTY && l.keys[i] != key { i = (i + 1) & mask }
+    if l.keys[i] == EMPTY { l.used += 1 }
+    l.keys[i] = key
+    l.values[i] = value
+}

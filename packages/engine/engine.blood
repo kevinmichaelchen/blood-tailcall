@@ -1,0 +1,118 @@
+/// GraphQL execution without I/O.
+///
+/// `Engine.start` turns a request into a `Run`. The caller performs the calls in `Run.outbox`, gives
+/// the replies to `Engine.reply`, and calls `Engine.write` once `Run.done`.
+namespace engine
+
+priv struct Entry { q: gql.Query, op: u64, conditions: Vec<str>, variants: Map<str, u32> }
+
+/// State that requests on one event loop share.
+pub struct Engine {
+    pub docs: Docs,
+    pub plans: Plans = Plans {},
+    entries: Vec<Entry> = [],
+    at: Map<str, u32>,
+    limits: Limits,
+    query_limits: gql.Limits,
+}
+
+pub enum Started { Run { run: Run }, Refused { problems: Vec<Problem> } }
+
+priv const MAX_ENTRIES: u64 = 512
+priv const MAX_VARIANTS: u64 = 16
+
+pub fn Engine.new(s: schema.Schema, limits: Limits, query_limits: gql.Limits) -> Engine {
+    let docs = Docs {}
+    let _ = docs.add(parsed("{}"))
+    let _ = docs.add(tape.Doc.parse(s.describe()) catch { _ => parsed("{}") })
+    for t in s.exprs { let _ = docs.add(if t.is_const() { parsed(t.text()) } else { parsed("null") }) }
+    Engine { docs, at: Map.new(), limits, query_limits }
+}
+
+priv fn parsed(text: str) -> tape.Doc { tape.Doc.parse_str(text) catch { _ => tape.Doc.new() } }
+
+priv fn refused(msg: str) -> Started { .Refused { problems: [Problem { msg: msg.clone(), pos: .None }] } }
+
+/// Starts the request in `body`, the JSON object that a client posted.
+pub fn Engine.start(mut e: Engine, s: schema.Schema, body: tape.Doc, move headers: Vec<Pair>) -> Started {
+    if !(body.kind(0) is .Obj) { return refused("The request must be a JSON object.") }
+    let .Some(query_at) = body.get(0, "query") else { return refused("The request has no query.") }
+    let .Some(query) = body.text(query_at) else { return refused("The query must be a string.") }
+    let name: Option<str> = .None
+    if body.get(0, "operationName") is .Some(at) {
+        match body.kind(at) { .Str => name = body.text(at), .Null => (), _ => return refused("The operation name must be a string.") }
+    }
+    let given: Option<(view tape.Doc, u32)> = .None
+    if body.get(0, "variables") is .Some(at) {
+        match body.kind(at) { .Obj => given = .Some((body, at)), .Null => (), _ => return refused("The variables must be an object.") }
+    }
+
+    let key = "${name ?? ""}\n$query"
+    let entry: u64 = 0
+    if e.at.lookup(key) is .Some(i) { entry = i.to_u64() } else {
+        let q = gql.parse_query(query, e.query_limits) catch { gql.Bad { msg, pos } => return .Refused { problems: [Problem { msg, pos: .Some(pos) }] } }
+        let problems = validate(s, q)
+        if !problems.is_empty() { return .Refused { problems } }
+        let op: u64 = 0
+        if name is .Some(n) {
+            let .Some(i) = q.ops.find_index({ o => o.name == .Some(n.clone()) }) else { return refused("Unknown operation named \"$n\".") }
+            op = i
+        } else if q.ops.len() > 1 { return refused("Must provide operation name if query contains multiple operations.") }
+        if q.ops.is_empty() { return refused("Must provide an operation.") }
+        if e.entries.len() >= MAX_ENTRIES { e.forget() }
+        entry = e.entries.len()
+        let conditions = condition_vars(q)
+        e.entries.push(Entry { q, op, conditions, variants: Map.new() })
+        e.at.insert(key, entry.to_u32())
+    }
+
+    let op = e.entries[entry].op
+    let vars = coerce_vars(s, e.entries[entry].q.ops[op], given) catch { p => return .Refused { problems: [p] } }
+    let variant = ""
+    for c in e.entries[entry].conditions { variant.push(if vars.get(0, c) is .Some(v) { if vars.kind(v) is .True { "1" } else { "0" } } else { "-" }) }
+    let plan: u32 = 0
+    if e.entries[entry].variants.lookup(variant) is .Some(p) { plan = p; e.plans.hold(p) } else {
+        let made = plan_operation(s, e.entries[entry].q, op, vars, e.limits) catch { p => return .Refused { problems: [p] } }
+        plan = e.plans.add(move made)
+        if e.entries[entry].variants.len() < MAX_VARIANTS { e.plans.hold(plan); e.entries[entry].variants.insert(variant, plan) }
+    }
+
+    let args: Vec<tape.Doc> = []
+    let problem: Option<Problem> = .None
+    for p in e.plans.plan(plan).pending {
+        let one = build_args(s, p.args, p.defs, vars, p.pos) catch { bad => { problem = .Some(bad); break } }
+        args.push(one)
+    }
+    if problem is .Some(bad) { e.plans.release(plan); return .Refused { problems: [bad.clone()] } }
+    let p = e.plans.plan(plan)
+    let run = Run {
+        plan, args, headers, empty: parsed("{}"), open: Vec.filled(p.steps.len(), 0),
+        group_at: Map.new(), call_at: Map.new(), next_root: p.steps[0].first,
+    }
+    if p.steps[0].wants { run.advance(mut e.docs, s, p, e.limits) } else { run.next_root = std.u32.MAX }
+    .Run { run }
+}
+
+/// Empties the plan cache. Plans in use stay until their runs end.
+priv fn Engine.forget(mut e: Engine) {
+    for x in e.entries { for p in x.variants.values() { e.plans.release(p) } }
+    e.entries.clear()
+    e.at.clear()
+}
+
+pub fn Engine.reply(mut e: Engine, s: schema.Schema, mut run: Run, id: u32, move reply: Reply) {
+    run.reply(mut e.docs, s, e.plans.plan(run.plan), e.limits, id, move reply)
+}
+
+pub fn Engine.write(e: Engine, s: schema.Schema, run: Run, mut out: std.bytes.Bytes) {
+    run.write(e.docs, s, e.plans.plan(run.plan), e.limits, mut out)
+}
+
+/// Must be called once for every run, finished or not.
+pub fn Engine.finish(mut e: Engine, mut run: Run) {
+    run.release(mut e.docs)
+    e.plans.release(run.plan)
+}
+
+/// Whether requests with the same body can share one execution.
+pub fn Engine.shareable(e: Engine, run: Run) -> bool { e.plans.plan(run.plan).shareable }

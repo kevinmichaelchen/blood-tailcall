@@ -1,0 +1,309 @@
+/// Writes the response, straight from the upstream bytes.
+namespace engine
+
+@derive(Copy)
+priv enum Place { Key { step: u32 }, Index { n: u32 } }
+
+priv struct Writer {
+    out: std.bytes.Bytes,
+    errors: std.bytes.Bytes,
+    error_count: u64 = 0,
+    path: Vec<Place> = [],
+    dead: bool = false,
+}
+
+/// What a writer reads from.
+priv struct Source { run: view Run, docs: view Docs, s: view schema.Schema, plan: view Plan, limits: Limits }
+
+/// Appends `{"data": ..}` for a finished run.
+pub fn Run.write(r: Run, docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, mut out: std.bytes.Bytes) {
+    if r.dead is .Some(why) { push_problems(mut out, [Problem { msg: why.clone(), pos: .None }]); return }
+    let x = Source { run: r, docs, s, plan, limits }
+    let start = out.len()
+    let w = Writer { out: std.mem.replace(mut out, std.bytes.Bytes.new()), errors: std.bytes.Bytes.new() }
+    w.out.push_str("{\"data\":")
+    let from = w.out.len()
+    if !w.object(x, 0, HERE_ROOT) { w.out.truncate(from); w.out.push_str("null") }
+    if w.dead {
+        w.out.truncate(start)
+        push_problems(mut w.out, [Problem { msg: "The response is too large.", pos: .None }])
+    } else {
+        if w.error_count > 0 {
+            w.out.push_str(",\"errors\":[")
+            w.out.push_bytes(w.errors.view_of())
+            w.out.push_byte(']')
+        }
+        w.out.push_byte('}')
+    }
+    out = std.mem.replace(mut w.out, std.bytes.Bytes.new())
+}
+
+priv const HERE_ROOT: Ref = Ref { doc: EMPTY_DOC, node: 0 }
+
+/// A response for a request that could not be executed.
+pub fn push_problems(mut out: std.bytes.Bytes, list: Vec<Problem>) {
+    out.push_str("{\"errors\":[")
+    for i in 0..list.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"message\":")
+        tape.push_string(mut out, list[i].msg)
+        if list[i].pos is .Some(p) { push_location(mut out, p) }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn push_location(mut out: std.bytes.Bytes, p: gql.Pos) {
+    out.push_str(",\"locations\":[{\"line\":")
+    out.push_u64(p.line.to_u64())
+    out.push_str(",\"column\":")
+    out.push_u64(p.col.to_u64())
+    out.push_str("}]")
+}
+
+/// Records an error at the current place. Always gives false, for the caller to return.
+priv fn Writer.fail(mut w: Writer, x: Source, k: u32, msg: str, extensions: Option<Vec<u8>>) -> bool {
+    w.error_count += 1
+    if w.error_count > x.limits.errors { return false }
+    if w.error_count > 1 { w.errors.push_byte(',') }
+    w.errors.push_str("{\"message\":")
+    tape.push_string(mut w.errors, msg)
+    push_location(mut w.errors, x.plan.steps[k.to_u64()].pos)
+    w.errors.push_str(",\"path\":[")
+    for i in 0..w.path.len() {
+        if i > 0 { w.errors.push_byte(',') }
+        match w.path[i] {
+            .Key(step) => tape.push_string(mut w.errors, x.plan.steps[step.to_u64()].key),
+            .Index(n) => w.errors.push_u64(n.to_u64()),
+        }
+    }
+    w.errors.push_byte(']')
+    if extensions is .Some(e) { w.errors.push_str(",\"extensions\":"); w.errors.push_bytes(e) }
+    w.errors.push_byte('}')
+    false
+}
+
+priv fn Writer.null(mut w: Writer, x: Source, k: u32, wrap: gql.Wrap) -> bool {
+    if wrap.required() {
+        let st = x.plan.steps[k.to_u64()]
+        return w.fail(x, k, "Cannot return null for non-nullable field ${x.s.types[st.owner.to_u64()].name}.${st.name}.", .None)
+    }
+    w.out.push_str("null")
+    true
+}
+
+/// Gives false if a required value is missing, so that the caller becomes null as well.
+priv fn Writer.object(mut w: Writer, x: Source, step: u32, at: Ref) -> bool {
+    w.out.push_byte('{')
+    let first = x.plan.steps[step.to_u64()].first
+    for k in first..x.plan.steps[step.to_u64()].last {
+        if k > first { w.out.push_byte(',') }
+        w.out.push_str(x.plan.steps[k.to_u64()].label)
+        if !w.field(x, k, at) { return false }
+        if w.out.len() > x.limits.response { w.dead = true; return false }
+    }
+    w.out.push_byte('}')
+    true
+}
+
+priv fn Writer.field(mut w: Writer, x: Source, k: u32, at: Ref) -> bool {
+    let st = x.plan.steps[k.to_u64()]
+    if st.shape is .Typename {
+        w.out.push_byte('"')
+        w.out.push_str(x.s.types[st.owner.to_u64()].name)
+        w.out.push_byte('"')
+        return true
+    }
+    w.path.push(.Key { step: k })
+    let wrap = st.ty.wrap
+    let good = match st.source {
+        .Parent => if x.docs.doc(at.doc).get(at.node, st.name) is .Some(node) { w.value(x, k, Ref { doc: at.doc, node }, wrap) } else { w.null(x, k, wrap) },
+        .Group => w.value(x, k, HERE_ROOT, wrap),
+        .MetaSchema => w.value(x, k, Ref { doc: META_DOC, node: x.docs.doc(META_DOC).get(0, "schema") ?? 0 }, wrap),
+        .Expr(i) => if x.s.exprs[i.to_u64()].is_const() { w.value(x, k, Ref { doc: FIRST_EXPR + i, node: 0 }, wrap) } else { w.linked(x, k, at, wrap) },
+        .Http(_) | .MetaType => w.linked(x, k, at, wrap),
+    }
+    let _ = w.path.pop() ?? Place.Index { n: 0 }
+    good
+}
+
+priv fn Writer.linked(mut w: Writer, x: Source, k: u32, at: Ref, wrap: gql.Wrap) -> bool {
+    match x.run.links.find(slot_of(k, at)) ?? Link.Null {
+        .One(to) => w.value(x, k, to, wrap),
+        .Failed(f) => {
+            let failure = x.run.failures[f.to_u64()]
+            let _ = w.fail(x, k, failure.msg, failure.extensions)
+            if wrap.required() { return false }
+            w.out.push_str("null")
+            true
+        }
+        .Many { doc, first, count } => {
+            let start = w.out.len()
+            w.out.push_byte('[')
+            for i in 0..count {
+                if i > 0 { w.out.push_byte(',') }
+                w.path.push(.Index { n: i })
+                let good = w.value(x, k, Ref { doc, node: x.docs.many(doc, first + i) }, wrap.item())
+                let _ = w.path.pop() ?? Place.Index { n: 0 }
+                if !good {
+                    w.out.truncate(start)
+                    if wrap.required() || w.dead { return false }
+                    w.out.push_str("null")
+                    return true
+                }
+            }
+            w.out.push_byte(']')
+            true
+        }
+        .Null | .Wait => w.null(x, k, wrap),
+    }
+}
+
+/// Writes one value, or null in its place if the type allows that.
+priv fn Writer.value(mut w: Writer, x: Source, k: u32, at: Ref, wrap: gql.Wrap) -> bool {
+    let d = x.docs.doc(at.doc)
+    let kind = d.kind(at.node)
+    if kind is .Null { return w.null(x, k, wrap) }
+    let start = w.out.len()
+    let st = x.plan.steps[k.to_u64()]
+    let good = if wrap.is_list() { w.list(x, k, at, wrap) } else {
+        match st.shape {
+            .Object => if !(kind is .Obj) { w.mismatch(x, k, at) } else { w.object(x, k, if st.is_type { target(d, at) } else { at }) },
+            .Enum => w.enum_value(x, k, at),
+            .Leaf(scalar) => w.leaf(x, k, at, scalar),
+            .Typename => true,
+        }
+    }
+    if good { return true }
+    w.out.truncate(start)
+    if wrap.required() || w.dead { return false }
+    w.out.push_str("null")
+    true
+}
+
+/// A type inside the introspection document is a link to its full description.
+priv fn target(d: tape.Doc, at: Ref) -> Ref {
+    let .Some(link) = d.get(at.node, "@t") else { return at }
+    let .Some(types) = d.get(0, "types") else { return at }
+    let n = std.num.parse_u64(std.text.from_utf8_lossy(d.raw(link))) ?? 0
+    Ref { doc: at.doc, node: d.at(types, n) ?? at.node }
+}
+
+priv fn Writer.list(mut w: Writer, x: Source, k: u32, at: Ref, wrap: gql.Wrap) -> bool {
+    let d = x.docs.doc(at.doc)
+    if !(d.kind(at.node) is .Arr) { return w.mismatch(x, k, at) }
+    let hide = x.plan.steps[k.to_u64()].hide_deprecated && !wants_deprecated(x, k)
+    w.out.push_byte('[')
+    let item = wrap.item()
+    let end = d.nodes[at.node.to_u64()].next
+    let i = at.node + 1
+    let n: u32 = 0
+    while i < end {
+        let node = i
+        i = d.nodes[i.to_u64()].next
+        if hide { if d.get(node, "isDeprecated") is .Some(f) { if d.kind(f) is .True { continue } } }
+        if n > 0 { w.out.push_byte(',') }
+        w.path.push(.Index { n })
+        let good = w.value(x, k, Ref { doc: at.doc, node }, item)
+        let _ = w.path.pop() ?? Place.Index { n: 0 }
+        if !good { return false }
+        if w.out.len() > x.limits.response { w.dead = true; return false }
+        n += 1
+    }
+    w.out.push_byte(']')
+    true
+}
+
+priv fn wants_deprecated(x: Source, k: u32) -> bool {
+    let args = args_of(x.plan, x.run.args, x.run.empty, k)
+    if args.get(0, "includeDeprecated") is .Some(v) { args.kind(v) is .True } else { false }
+}
+
+priv fn Writer.mismatch(mut w: Writer, x: Source, k: u32, at: Ref) -> bool {
+    let raw = x.docs.doc(at.doc).json(at.node)
+    let text = std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), 60)])
+    let shown = if raw.len() > 60 { "$text..." } else { text }
+    let st = x.plan.steps[k.to_u64()]
+    w.fail(x, k, "${x.s.ty_text(st.ty)} cannot represent value: $shown", .None)
+}
+
+priv fn Writer.enum_value(mut w: Writer, x: Source, k: u32, at: Ref) -> bool {
+    let d = x.docs.doc(at.doc)
+    let t = x.s.types[x.plan.steps[k.to_u64()].ty.base.to_u64()]
+    if d.kind(at.node) is .Str {
+        let raw = d.raw(at.node)
+        for v in t.values { if std.bytes.cmp(raw, v.name) is .Equal { w.out.push_bytes(d.json(at.node)); return true } }
+    }
+    w.mismatch(x, k, at)
+}
+
+/// Checks and converts one scalar, as "Result Coercion" in the specification asks.
+priv fn Writer.leaf(mut w: Writer, x: Source, k: u32, at: Ref, scalar: schema.Scalar) -> bool {
+    let d = x.docs.doc(at.doc)
+    let kind = d.kind(at.node)
+    match scalar {
+        .Any => { w.out.push_bytes(d.json(at.node)); return true }
+        .Str => match kind {
+            .Str => { w.out.push_bytes(d.json(at.node)); return true }
+            .Int | .Float | .True | .False => { w.quoted(d.raw(at.node)); return true }
+            _ => (),
+        },
+        .Id => match kind {
+            .Str => { w.out.push_bytes(d.json(at.node)); return true }
+            .Int => { w.quoted(d.raw(at.node)); return true }
+            _ => (),
+        },
+        .Int => match kind {
+            .Int | .Float | .Str => if whole(d.raw(at.node)) is .Some(n) { w.out.push_i64(n); return true },
+            .True => { w.out.push_byte('1'); return true }
+            .False => { w.out.push_byte('0'); return true }
+            _ => (),
+        },
+        .Float => match kind {
+            .Int | .Float => { w.out.push_bytes(d.raw(at.node)); return true }
+            .Str => if is_number(d.raw(at.node)) { w.out.push_bytes(d.raw(at.node)); return true },
+            .True => { w.out.push_byte('1'); return true }
+            .False => { w.out.push_byte('0'); return true }
+            _ => (),
+        },
+        .Bool => match kind {
+            .True | .False => { w.out.push_bytes(d.raw(at.node)); return true }
+            .Int => { w.out.push_str(if whole(d.raw(at.node)) == .Some(0) { "false" } else { "true" }); return true }
+            _ => (),
+        },
+    }
+    w.mismatch(x, k, at)
+}
+
+priv fn Writer.quoted(mut w: Writer, s: [u8]) { w.out.push_byte('"'); w.out.push_bytes(s); w.out.push_byte('"') }
+
+priv fn is_number(s: [u8]) -> bool {
+    let nodes: Vec<tape.Node> = []
+    tape.parse_into(s, mut nodes) catch { _ => return false }
+    nodes.len() == 1 && (nodes[0].kind is .Int || nodes[0].kind is .Float)
+}
+
+/// A whole number that fits 32 bits, also when written as `5.0` or `1e3`.
+@overflow(wrap)
+priv fn whole(s: [u8]) -> Option<i64> {
+    let n = s.len()
+    if n == 0 || n > 400 { return .None }
+    let at: u64 = if s[0] == '-' { 1 } else { 0 }
+    let plain = n - at > 0 && n - at <= 10
+    let v: i64 = 0
+    let i = at
+    while i < n && plain {
+        if s[i] < '0' || s[i] > '9' { plain = false } else { v = v * 10 + (s[i] - '0').to_i64(); i += 1 }
+    }
+    if !plain {
+        if !is_number(s) { return .None }
+        let f = std.num.parse_f64(std.text.from_utf8_lossy(s)) catch { _ => return .None }
+        if f < -2147483648.0 || f > 2147483647.0 { return .None }
+        let t = f.to_i64()
+        if t.to_f64() != f { return .None }
+        return .Some(t)
+    }
+    if at == 1 { v = 0 - v }
+    if v < -2147483648 || v > 2147483647 { return .None }
+    .Some(v)
+}

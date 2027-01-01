@@ -1,0 +1,433 @@
+/// One request being executed. Hands out upstream calls and takes back replies, without doing any I/O.
+namespace engine
+
+/// An upstream call for the server to make.
+pub struct Outgoing {
+    pub id: u32,
+    pub http: u32,
+    /// Path and query.
+    pub target: Vec<u8>,
+    /// Complete header lines.
+    pub headers: Vec<u8>,
+    pub body: Option<Vec<u8>>,
+}
+
+pub enum Reply {
+    /// The body as JSON. The document is held once for the run.
+    Ok { doc: u32 },
+    /// An answer with an error status. The body, if it was JSON, is released by the run.
+    Status { code: u16, doc: Option<u32> },
+    Failed { why: str },
+}
+
+@derive(Copy)
+struct Consumer { step: u32, at: Ref, key: u32 }
+
+struct Call {
+    step: u32,
+    http: u32,
+    consumers: Vec<Consumer>,
+    /// Keys of a batch, empty for a single call.
+    keys: Vec<str>,
+    /// Set once the reply is in.
+    result: Option<Link> = .None,
+}
+
+/// A batch that is still being collected.
+struct Group {
+    step: u32,
+    http: u32,
+    before: Vec<u8>,
+    after: Vec<u8>,
+    headers: Vec<u8>,
+    keys: Vec<str> = [],
+    pairs: Vec<Vec<u8>> = [],
+    key_at: Map<str, u32>,
+    consumers: Vec<Consumer> = [],
+}
+
+pub struct Failure { pub msg: str, pub extensions: Option<Vec<u8>> }
+
+pub struct Run {
+    pub plan: u32,
+    /// The arguments that depend on variables, in the order of `Plan.pending`.
+    args: Vec<tape.Doc>,
+    headers: Vec<Pair>,
+    empty: tape.Doc,
+    links: Links = Links {},
+    failures: Vec<Failure> = [],
+    calls: Vec<Call> = [],
+    /// Unfinished calls by step.
+    open: Vec<u32>,
+    groups: Vec<Group> = [],
+    group_at: Map<str, u32>,
+    call_at: Map<str, u32>,
+    waiting: u32 = 0,
+    /// Documents to give back.
+    held: Vec<u32> = [],
+    next_root: u32,
+    /// How much walking is still allowed. Bounds the cost of any query against any reply.
+    work: i64 = 200_000_000,
+    dead: Option<str> = .None,
+    pub outbox: Vec<Outgoing> = [],
+}
+
+/// The documents that exist before any request.
+pub const EMPTY_DOC: u32 = 0
+pub const META_DOC: u32 = 1
+pub const FIRST_EXPR: u32 = 2
+
+priv const HERE: Ref = Ref { doc: EMPTY_DOC, node: 0 }
+
+pub fn Run.done(r: Run) -> bool { r.dead is .Some(_) || (r.waiting == 0 && r.groups.is_empty() && r.next_root == std.u32.MAX) }
+
+/// Ends a request early. Replies that are still on their way no longer matter.
+pub fn Run.kill(mut r: Run, why: str) {
+    if r.dead is .None { r.dead = .Some(why.clone()) }
+    r.outbox.clear()
+    r.groups.clear()
+}
+
+pub fn Run.release(mut r: Run, mut docs: Docs) {
+    for d in r.held { docs.release(d) }
+    r.held.clear()
+}
+
+fn args_of(plan: Plan, built: Vec<tape.Doc>, empty: tape.Doc, k: u32) -> view tape.Doc from { plan, built, empty } {
+    match plan.steps[k.to_u64()].args {
+        .None => empty,
+        .Fixed { at } => plan.fixed[at.to_u64()],
+        .PerRequest { at } => built[at.to_u64()],
+    }
+}
+
+fn Run.fault(mut r: Run, msg: str) -> Link {
+    r.failures.push(Failure { msg: msg.clone(), extensions: .None })
+    .Failed { at: r.failures.len().to_u32() - 1 }
+}
+
+/// Starts or continues. Queries expand all at once, mutations one root field after the other.
+pub fn Run.advance(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits) {
+    while r.dead is .None {
+        if r.flush(s, plan, limits) { continue }
+        if r.next_root == std.u32.MAX || r.waiting > 0 || !r.groups.is_empty() { return }
+        let root = plan.steps[0]
+        if plan.kind is .Mutation {
+            if r.next_root < root.last {
+                let k = r.next_root
+                r.next_root += 1
+                // A mutation may have changed what an earlier read returned.
+                r.call_at.clear()
+                if plan.steps[k.to_u64()].wants { r.field(mut docs, s, plan, limits, k, HERE) }
+            } else { r.next_root = std.u32.MAX }
+        } else {
+            r.next_root = std.u32.MAX
+            r.object(mut docs, s, plan, limits, 0, HERE)
+        }
+    }
+}
+
+fn Run.object(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, step: u32, at: Ref) {
+    for k in plan.steps[step.to_u64()].first..plan.steps[step.to_u64()].last {
+        if plan.steps[k.to_u64()].wants { r.field(mut docs, s, plan, limits, k, at) }
+        if r.dead is .Some(_) { return }
+    }
+}
+
+fn Run.field(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, k: u32, at: Ref) {
+    let source = plan.steps[k.to_u64()].source
+    let wrap = plan.steps[k.to_u64()].ty.wrap
+    r.work -= 1
+    if r.work < 0 { r.kill("The request is too expensive."); return }
+    match source {
+        .Parent => {
+            let found = docs.doc(at.doc).find(at.node, plan.steps[k.to_u64()].name, mut r.work)
+            if found is .Some(node) { r.value(mut docs, s, plan, limits, k, Ref { doc: at.doc, node }, wrap) }
+        }
+        .Group => r.value(mut docs, s, plan, limits, k, HERE, wrap),
+        .MetaSchema => (),
+        .MetaType => {
+            let link: Link = .Null
+            let args = args_of(plan, r.args, r.empty, k)
+            if args.get(0, "name") is .Some(n) {
+                if s.find(args.text(n) ?? "") is .Some(t) {
+                    let meta = docs.doc(META_DOC)
+                    if meta.get(0, "types") is .Some(list) {
+                        if meta.at(list, t.to_u64()) is .Some(node) { link = .One { at: Ref { doc: META_DOC, node } } }
+                    }
+                }
+            }
+            r.links.set(slot_of(k, at), link)
+        }
+        .Expr(i) => {
+            let t = s.exprs[i.to_u64()]
+            if t.is_const() { r.value(mut docs, s, plan, limits, k, Ref { doc: FIRST_EXPR + i, node: 0 }, wrap); return }
+            if r.links.find(slot_of(k, at)) is .Some(_) { return }
+            let text: Vec<u8> = []
+            let _ = push_template(mut text, t, Scope { args: args_of(plan, r.args, r.empty, k), parent: docs.doc(at.doc), node: at.node, headers: r.headers }, .None)
+            r.work -= text.len().to_i64()
+            let doc = tape.Doc.parse(move text) catch { _ => { let l = r.fault("The expression did not give valid JSON."); r.links.set(slot_of(k, at), l); return } }
+            if r.held.len() >= 200_000 { r.kill("The request is too expensive."); return }
+            let id = docs.add(move doc)
+            r.held.push(id)
+            r.links.set(slot_of(k, at), .One { at: Ref { doc: id, node: 0 } })
+            r.value(mut docs, s, plan, limits, k, Ref { doc: id, node: 0 }, wrap)
+        }
+        .Http(i) => r.request(mut docs, s, plan, limits, k, i, at),
+    }
+}
+
+/// Looks for fields to fetch below a value.
+fn Run.value(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, k: u32, at: Ref, wrap: gql.Wrap) {
+    r.work -= 1
+    if r.work < 0 { r.kill("The request is too expensive."); return }
+    if !(plan.steps[k.to_u64()].shape is .Object) { return }
+    let kind = docs.doc(at.doc).kind(at.node)
+    if wrap.is_list() {
+        if !(kind is .Arr) { return }
+        let end = docs.doc(at.doc).nodes[at.node.to_u64()].next
+        let i = at.node + 1
+        while i < end && r.dead is .None {
+            r.value(mut docs, s, plan, limits, k, Ref { doc: at.doc, node: i }, wrap.item())
+            i = docs.doc(at.doc).nodes[i.to_u64()].next
+        }
+    } else if kind is .Obj { r.object(mut docs, s, plan, limits, k, at) }
+}
+
+fn Run.request(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, k: u32, http: u32, at: Ref) {
+    let slot = slot_of(k, at)
+    // Two parents can share one value, when a batch gave both the same item.
+    if r.links.find(slot) is .Some(_) { return }
+    let h = s.https[http.to_u64()]
+    let made = render(h, Scope { args: args_of(plan, r.args, r.empty, k), parent: docs.doc(at.doc), node: at.node, headers: r.headers }, s.upstream.allowed_headers)
+    match move made {
+        .Nothing => r.links.set(slot, .Null),
+        .Refused(why) => { let l = r.fault(why); r.links.set(slot, l) }
+        .Ready { target, headers, body } => {
+            r.work -= target.len().to_i64()
+            let shared: Option<str> = .None
+            if h.method == "GET" && body is .None {
+                let id: Vec<u8> = []
+                id.push_u32_le(h.host)
+                id.append_copy(headers)
+                id.push(0)
+                id.append_copy(target)
+                let name = std.Vec.into_str_lossy(move id)
+                if r.call_at.lookup(name) is .Some(c) {
+                    let me = Consumer { step: k, at, key: 0 }
+                    if r.calls[c.to_u64()].result is .Some(l) { r.settle(mut docs, s, plan, limits, me, l) }
+                    else {
+                        r.links.set(slot, .Wait)
+                        r.calls[c.to_u64()].consumers.push(me)
+                    }
+                    return
+                }
+                shared = .Some(name)
+            }
+            r.links.set(slot, .Wait)
+            let id = r.send(k, http, move target, move headers, move body, [Consumer { step: k, at, key: 0 }], [], limits)
+            if shared is .Some(name) { r.call_at.insert(name.clone(), id) }
+        }
+        .Keyed { before, after, pair, key, headers } => {
+            let id: Vec<u8> = []
+            id.push_u32_le(k)
+            id.append_copy(before)
+            id.push(0)
+            id.append_copy(after)
+            id.push(0)
+            id.append_copy(headers)
+            let name = std.Vec.into_str_lossy(move id)
+            let g: u64 = 0
+            if r.group_at.lookup(name) is .Some(i) { g = i.to_u64() } else {
+                if r.groups.len() > limits.calls { r.kill("The query needs too many upstream requests."); return }
+                g = r.groups.len()
+                r.group_at.insert(name, g.to_u32())
+                r.groups.push(Group { step: k, http, before, after, headers, key_at: Map.new() })
+            }
+            let n = r.groups[g].keys.len().to_u32()
+            if r.groups[g].key_at.lookup(key) is .Some(i) { n = i } else {
+                r.groups[g].key_at.insert(key.clone(), n)
+                r.groups[g].keys.push(key)
+                r.groups[g].pairs.push(pair)
+            }
+            r.groups[g].consumers.push(Consumer { step: k, at, key: n })
+            r.links.set(slot, .Wait)
+        }
+    }
+}
+
+fn Run.send(mut r: Run, step: u32, http: u32, move target: Vec<u8>, move headers: Vec<u8>, move body: Option<Vec<u8>>, move consumers: Vec<Consumer>, move keys: Vec<str>, limits: Limits) -> u32 {
+    let id = r.calls.len().to_u32()
+    if r.calls.len() >= limits.calls { r.kill("The query needs too many upstream requests."); return 0 }
+    r.calls.push(Call { step, http, consumers, keys })
+    r.open[step.to_u64()] += 1
+    r.waiting += 1
+    r.outbox.push(Outgoing { id, http, target, headers, body })
+    id
+}
+
+/// Sends the batches that no earlier step can still add keys to. Gives true if it sent any.
+fn Run.flush(mut r: Run, s: schema.Schema, plan: Plan, limits: Limits) -> bool {
+    if r.groups.is_empty() { return false }
+    let collecting: Vec<bool> = Vec.filled(plan.steps.len(), false)
+    for g in r.groups { collecting[g.step.to_u64()] = true }
+    let ready: Vec<bool> = []
+    for g in r.groups {
+        let clear = true
+        let at = g.step
+        while at != 0 && clear {
+            at = plan.steps[at.to_u64()].parent
+            if r.open[at.to_u64()] > 0 || collecting[at.to_u64()] { clear = false }
+        }
+        ready.push(clear)
+    }
+    if !ready.contains(true) { return false }
+    let groups = std.mem.replace(mut r.groups, [])
+    r.group_at.clear()
+    let n: u64 = 0
+    for g in move groups {
+        n += 1
+        if !ready[n - 1] {
+            r.group_at.insert(group_name(g), r.groups.len().to_u32())
+            r.groups.push(g)
+            continue
+        }
+        r.send_batches(s, move g, limits)
+        if r.dead is .Some(_) { return true }
+    }
+    true
+}
+
+priv fn group_name(g: Group) -> str {
+    let id: Vec<u8> = []
+    id.push_u32_le(g.step)
+    id.append_copy(g.before)
+    id.push(0)
+    id.append_copy(g.after)
+    id.push(0)
+    id.append_copy(g.headers)
+    std.Vec.into_str_lossy(move id)
+}
+
+fn Run.send_batches(mut r: Run, s: schema.Schema, move g: Group, limits: Limits) {
+    let size = std.num.max(s.upstream.batch_size, 1)
+    let parts: Vec<Vec<Consumer>> = Vec.filled((g.keys.len() + size - 1) / size, [])
+    for c in g.consumers { parts[c.key.to_u64() / size].push(Consumer { step: c.step, at: c.at, key: (c.key.to_u64() % size).to_u32() }) }
+    for i in 0..parts.len() {
+        let from = i * size
+        let to = std.num.min(from + size, g.keys.len())
+        let target = g.before.clone()
+        let keys: Vec<str> = []
+        for j in from..to {
+            if j > from { target.push('&') }
+            target.append_copy(g.pairs[j])
+            keys.push(g.keys[j].clone())
+        }
+        target.append_copy(g.after)
+        let _ = r.send(g.step, g.http, move target, g.headers.clone(), .None, parts[i].clone(), move keys, limits)
+        if r.dead is .Some(_) { return }
+    }
+}
+
+/// Takes the reply to call `id` and continues. The run owns the reply's document from here on.
+pub fn Run.reply(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, id: u32, move reply: Reply) {
+    let link: Link = .Null
+    match move reply {
+        .Ok(doc) => { r.held.push(doc); link = .One { at: Ref { doc, node: 0 } } }
+        .Status { code, doc } => {
+            let extensions: Option<Vec<u8>> = .None
+            if doc is .Some(d) {
+                let body = docs.doc(d)
+                if body.kind(0) is .Obj && body.json(0).len() <= 16_384 { extensions = .Some(body.json(0).to_vec()) }
+                docs.release(d)
+            }
+            r.failures.push(Failure { msg: status_message(code), extensions })
+            link = .Failed { at: r.failures.len().to_u32() - 1 }
+        }
+        .Failed(why) => link = r.fault(why),
+    }
+    if r.dead is .Some(_) { return }
+    let c = id.to_u64()
+    r.waiting -= 1
+    let step = r.calls[c].step.to_u64()
+    let consumers = std.mem.replace(mut r.calls[c].consumers, [])
+    let keys = std.mem.replace(mut r.calls[c].keys, [])
+    r.calls[c].result = .Some(link)
+    if !keys.is_empty() && link is .One(at) { r.distribute(mut docs, s, plan, limits, consumers, keys, r.calls[c].http, at) }
+    else { for x in consumers { r.settle(mut docs, s, plan, limits, x, link) } }
+    r.open[step] -= 1
+    r.advance(mut docs, s, plan, limits)
+}
+
+/// Records what a field got, and looks for more to fetch below it.
+fn Run.settle(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, c: Consumer, link: Link) {
+    r.links.set(slot_of(c.step, c.at), link)
+    let wrap = plan.steps[c.step.to_u64()].ty.wrap
+    if !plan.steps[c.step.to_u64()].wants { return }
+    match link {
+        .One(at) => r.value(mut docs, s, plan, limits, c.step, at, wrap),
+        .Many { doc, first, count } => {
+            if !wrap.is_list() { return }
+            for i in first..first + count { r.value(mut docs, s, plan, limits, c.step, Ref { doc, node: docs.many(doc, i) }, wrap.item()) }
+        }
+        _ => (),
+    }
+}
+
+/// Gives every key of a batch the items that carry it.
+fn Run.distribute(mut r: Run, mut docs: Docs, s: schema.Schema, plan: Plan, limits: Limits, consumers: Vec<Consumer>, keys: Vec<str>, http: u32, at: Ref) {
+    let path: Vec<str> = if s.https[http.to_u64()].batch is .Some(b) { b.path.clone() } else { [] }
+    let found: Vec<(str, u32)> = []
+    gather(docs.doc(at.doc), at.node, path, 0, std.u32.MAX, mut found, mut r.work)
+    let index: Map<str, u32> = Map.new()
+    for i in 0..keys.len() { index.insert(keys[i].clone(), i.to_u32()) }
+    let nodes: Vec<Vec<u32>> = Vec.filled(keys.len(), [])
+    for (key, node) in found { if index.lookup(key) is .Some(i) { nodes[i.to_u64()].push(node) } }
+    let firsts: Vec<u32> = []
+    for list in nodes { firsts.push(docs.add_many(at.doc, list)) }
+    for c in consumers {
+        let k = c.key.to_u64()
+        let list = plan.steps[c.step.to_u64()].ty.wrap.is_list()
+        let link: Link = if list { .Many { doc: at.doc, first: firsts[k], count: nodes[k].len().to_u32() } }
+            else if nodes[k].is_empty() { .Null } else { .One { at: Ref { doc: at.doc, node: nodes[k][0] } } }
+        r.settle(mut docs, s, plan, limits, c, link)
+        if r.dead is .Some(_) { return }
+    }
+}
+
+/// Finds every value at `path` below a reply, with the innermost list item that holds it.
+priv fn gather(d: tape.Doc, at: u32, path: Vec<str>, depth: u64, item: u32, mut out: Vec<(str, u32)>, mut work: i64) {
+    work -= 1
+    if work < 0 { return }
+    if d.kind(at) is .Arr {
+        let end = d.nodes[at.to_u64()].next
+        let i = at + 1
+        while i < end { gather(d, i, path, depth, i, mut out, mut work); i = d.nodes[i.to_u64()].next }
+        return
+    }
+    if depth == path.len() {
+        if item != std.u32.MAX {
+            let key: Vec<u8> = []
+            if push_text(mut key, d, at, .None) { out.push((std.Vec.into_str_lossy(move key), item)) }
+        }
+        return
+    }
+    if d.find(at, path[depth], mut work) is .Some(v) { gather(d, v, path, depth + 1, item, mut out, mut work) }
+}
+
+fn status_message(code: u16) -> str {
+    let kind = if code >= 500 { "server" } else { "client" }
+    "HTTP Error: HTTP status $kind error ($code${reason(code)})"
+}
+
+priv fn reason(code: u16) -> str {
+    match code {
+        300 => " Multiple Choices", 301 => " Moved Permanently", 302 => " Found", 303 => " See Other", 304 => " Not Modified",
+        307 => " Temporary Redirect", 308 => " Permanent Redirect",
+        400 => " Bad Request", 401 => " Unauthorized", 402 => " Payment Required", 403 => " Forbidden", 404 => " Not Found",
+        405 => " Method Not Allowed", 406 => " Not Acceptable", 408 => " Request Timeout", 409 => " Conflict", 410 => " Gone",
+        413 => " Payload Too Large", 415 => " Unsupported Media Type", 418 => " I'm a teapot", 422 => " Unprocessable Entity", 429 => " Too Many Requests",
+        500 => " Internal Server Error", 501 => " Not Implemented", 502 => " Bad Gateway", 503 => " Service Unavailable", 504 => " Gateway Timeout",
+        _ => "",
+    }
+}

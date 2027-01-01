@@ -61,8 +61,11 @@ pub fn Doc.json(d: Doc, i: u32) -> [u8] from { d } {
 @inline pub fn Doc.kind(d: Doc, i: u32) -> Kind { d.nodes[i.to_u64()].kind }
 
 /// The value of a member, or `None` if `i` is not an object or has no such key. The last one wins.
+pub fn Doc.get(d: Doc, i: u32, key: [u8]) -> Option<u32> { let work: i64 = 0; d.find(i, key, mut work) }
+
+/// The same as `get`. Takes the number of members it looked at from `work`.
 @overflow(wrap)
-pub fn Doc.get(d: Doc, i: u32, key: [u8]) -> Option<u32> {
+pub fn Doc.find(d: Doc, i: u32, key: [u8], mut work: i64) -> Option<u32> {
     let n = d.nodes[i.to_u64()]
     if !(n.kind is .Obj) { return .None }
     let bytes = d.bytes.view_of()
@@ -70,6 +73,7 @@ pub fn Doc.get(d: Doc, i: u32, key: [u8]) -> Option<u32> {
     let found: Option<u32> = .None
     let at = i + 1
     while at < n.next {
+        work -= 1
         let k = d.nodes[at.to_u64()]
         let s = k.start.to_u64()
         let e = k.end.to_u64()

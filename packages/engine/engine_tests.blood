@@ -1,0 +1,233 @@
+namespace engine
+
+priv const SDL: str = r#"
+schema @server(port: 8000) @upstream(batch: {delay: 1, maxSize: 2}, allowedHeaders: ["X-User"]) { query: Query mutation: Mutation }
+type Query {
+  posts: [Post] @http(url: "http://up/posts")
+  post(id: Int!): Post @http(url: "http://up/posts/{{.args.id}}")
+  strict: [Post!]! @http(url: "http://up/strict")
+  search(q: String, tags: [String!], limit: Int = 5): JSON @http(url: "http://up/s", query: [{key: "q", value: "{{.args.q}}"}, {key: "t", value: "{{.args.tags}}", skipEmpty: true}, {key: "n", value: "{{.args.limit}}"}])
+  hello(name: String): String @expr(body: "Hi {{.args.name}}")
+  greet: String! @expr(body: "Hello \"World\"")
+  file(name: String!): JSON @http(url: "http://up/f/{{.args.name}}")
+  who: JSON @http(url: "http://up/who", headers: [{key: "X-A", value: "{{.headers.x-user}}"}])
+  nums: Nums @http(url: "http://up/nums")
+}
+type Mutation {
+  add(input: NewPost!): Post @http(url: "http://up/posts", method: "POST", body: "{{.args.input}}")
+}
+input NewPost { title: String! kind: Kind = NEWS tags: [String] }
+enum Kind { NEWS BLOG }
+type Nums { i: Int f: Float s: String b: Boolean id: ID k: Kind l: [Int!] }
+type Post {
+  id: Int!
+  title: String
+  userId: Int
+  user: User @http(url: "http://up/users", query: [{key: "id", value: "{{.value.userId}}"}], batchKey: ["id"])
+  author: User @http(url: "http://up/users/{{.value.id}}")
+  kind: Kind
+}
+type User { id: Int! name: String! posts: [Post] @http(url: "http://up/posts", query: [{key: "userId", value: "{{.value.id}}"}], batchKey: ["userId"]) }
+"#
+
+priv fn setup() -> schema.Schema needs { std.sys.Env } fails { schema.Invalid } { schema.load([schema.File { name: "t", text: SDL.clone() }])? }
+
+/// Answers every call from a fixed table, and writes each address to `log`.
+priv fn serve(s: schema.Schema, mut e: Engine, body: str, table: [(str, str)], mut log: Vec<str>) -> str {
+    let doc = tape.Doc.parse_str(body) catch { _ => return "bad test" }
+    let out = std.bytes.Bytes.new()
+    let run = match e.start(s, doc, [Pair { name: "x-user", value: "u1" }]) {
+        .Run(run) => run,
+        .Refused(problems) => { push_problems(mut out, problems); return out.to_str() ?? "" }
+    }
+    while !run.done() {
+        let calls = std.mem.replace(mut run.outbox, [])
+        if calls.is_empty() { return "stuck" }
+        for c in calls {
+            let line = "${s.https[c.http.to_u64()].method} ${std.text.from_utf8_lossy(c.target)}"
+            if c.body is .Some(b) { line.push(" "); line.push(std.text.from_utf8_lossy(b)) }
+            let reply: Reply = .Failed { why: "no route" }
+            for (key, text) in table {
+                if line.starts_with(key) {
+                    reply = if text.starts_with("!") { .Status { code: 404, doc: .Some(e.docs.add(tape.Doc.parse_str(text[1..text.len()]) ?? tape.Doc.new())) } }
+                        else { .Ok { doc: e.docs.add(tape.Doc.parse_str(text) ?? tape.Doc.new()) } }
+                    break
+                }
+            }
+            log.push(line)
+            e.reply(s, mut run, c.id, move reply)
+        }
+    }
+    e.write(s, run, mut out)
+    e.finish(mut run)
+    out.to_str() ?? ""
+}
+
+priv fn ask(q: str, table: [(str, str)]) -> (str, str) needs { std.sys.Env } {
+    let s = setup() catch { schema.Invalid { faults } => return (faults[0].line(), "") }
+    let e = Engine.new(s, Limits {}, gql.Limits {})
+    let before = e.docs.live()
+    let body = std.bytes.Bytes.new()
+    let log: Vec<str> = []
+    let got = if q.starts_with("{\"") { serve(s, mut e, q, table, mut log) } else {
+        body.push_str("{\"query\":")
+        tape.push_string(mut body, q)
+        body.push_byte('}')
+        serve(s, mut e, body.to_str() ?? "", table, mut log)
+    }
+    if e.docs.live() != before { return ("leaked documents", "") }
+    (got, std.text.join(log, "\n"))
+}
+
+priv const POSTS: str = r#"[{"id":1,"userId":7,"title":"a"},{"id":2,"userId":8,"title":"b\n"},{"id":3,"userId":7},{"id":4,"userId":null}]"#
+
+test "a batch asks for each key once" {
+    provide { std.sys.Host } {
+        let (got, log) = ask("{ posts { id user { name } } }", [("GET /posts", POSTS), ("GET /users?id=7&id=8", r#"[{"id":8,"name":"H"},{"id":7,"name":"S"}]"#)])
+        assert got == r#"{"data":{"posts":[{"id":1,"user":{"name":"S"}},{"id":2,"user":{"name":"H"}},{"id":3,"user":{"name":"S"}},{"id":4,"user":null}]}}"#
+        assert log == "GET /posts\nGET /users?id=7&id=8"
+    }
+}
+
+test "batches of lists, split by size" {
+    provide { std.sys.Host } {
+        let (got, log) = ask("{ strict { author { posts { id } } } }", [
+            ("GET /strict", "[{\"id\":1},{\"id\":2},{\"id\":3}]"), ("GET /users/1", r#"{"id":1,"name":"x"}"#), ("GET /users/2", r#"{"id":2,"name":"y"}"#), ("GET /users/3", r#"{"id":3,"name":"z"}"#),
+            ("GET /posts?userId=1&userId=2", r#"[{"id":10,"userId":1},{"id":11,"userId":2},{"id":12,"userId":1}]"#), ("GET /posts?userId=3", "[]"),
+        ])
+        assert got == r#"{"data":{"strict":[{"author":{"posts":[{"id":10},{"id":12}]}},{"author":{"posts":[{"id":11}]}},{"author":{"posts":[]}}]}}"#
+        assert log.ends_with("GET /posts?userId=1&userId=2\nGET /posts?userId=3")
+    }
+}
+
+test "aliases, fragments, conditions and variables" {
+    provide { std.sys.Host } {
+        let (got, log) = ask(r#"{"query":"query Q($id: Int!, $no: Boolean = false) { a: post(id: $id) { ...F title @include(if: $no) } b: post(id: 5) { ...F } c: post(id: 5) { __typename } } fragment F on Post { id }","variables":{"id":5}}"#, [("GET /posts/5", "{\"id\":5,\"title\":\"t\"}")])
+        assert got == r#"{"data":{"a":{"id":5},"b":{"id":5},"c":{"__typename":"Post"}}}"#
+        // The same address is only asked once.
+        assert log == "GET /posts/5"
+    }
+}
+
+test "null reaches the nearest nullable parent" {
+    provide { std.sys.Host } {
+        let (a, _) = ask("{ strict { id title } greet }", [("GET /strict", "[{\"id\":1},{\"id\":null}]")])
+        assert a == r#"{"data":null,"errors":[{"message":"Cannot return null for non-nullable field Post.id.","locations":[{"line":1,"column":12}],"path":["strict",1,"id"]}]}"#
+        let (b, _) = ask("{ posts { id } greet }", [("GET /posts", "[{\"id\":1},{\"id\":\"x\"}]")])
+        assert b == r#"{"data":{"posts":[{"id":1},null],"greet":"Hello \"World\""},"errors":[{"message":"Int! cannot represent value: \"x\"","locations":[{"line":1,"column":11}],"path":["posts",1,"id"]}]}"#
+        let (c, _) = ask("{ greet post(id: 1) { id } }", [("GET /posts/1", "!{\"why\":\"gone\"}")])
+        assert c == r#"{"data":{"greet":"Hello \"World\"","post":null},"errors":[{"message":"HTTP Error: HTTP status client error (404 Not Found)","locations":[{"line":1,"column":9}],"path":["post"],"extensions":{"why":"gone"}}]}"#
+    }
+}
+
+test "values cannot change the address" {
+    provide { std.sys.Host } {
+        let (_, log) = ask(r#"{ search(q: "a b&n=9#é", tags: ["x", "y/z"]) }"#, [("GET /s", "1")])
+        assert log == "GET /s?q=a%20b%26n%3D9%23%C3%A9&t=x&t=y%2Fz&n=5"
+        let (_, log2) = ask(r#"{ search(q: null) file(name: "../a?b") }"#, [("GET ", "1")])
+        assert log2 == "GET /s?q&n=5\nGET /f/..%2Fa%3Fb"
+        let (got, log3) = ask(r#"{ file(name: "..") }"#, [("GET ", "1")])
+        assert log3 == "" && got.contains("does not fit in the address")
+    }
+}
+
+test "expressions with arguments" {
+    provide { std.sys.Host } {
+        let (got, _) = ask(r#"{ hello(name: "a\"b") }"#, [])
+        assert got == r#"{"data":{"hello":"Hi a\"b"}}"#
+    }
+}
+
+test "mutations run in order" {
+    provide { std.sys.Host } {
+        let (got, log) = ask(r#"mutation { a: add(input: {title: "x"}) { id user { name } } b: add(input: {title: "y", kind: BLOG, tags: "t"}) { id } }"#, [
+            (r#"POST /posts {"title":"x""#, r#"{"id":1,"userId":3}"#), ("POST /posts", "{\"id\":2}"), ("GET /users?id=3", r#"[{"id":3,"name":"n"}]"#),
+        ])
+        assert got == r#"{"data":{"a":{"id":1,"user":{"name":"n"}},"b":{"id":2}}}"#
+        assert log == "POST /posts {\"title\":\"x\",\"kind\":\"NEWS\"}\nGET /users?id=3\nPOST /posts {\"title\":\"y\",\"kind\":\"BLOG\",\"tags\":[\"t\"]}"
+    }
+}
+
+test "scalars are checked and converted" {
+    provide { std.sys.Host } {
+        let (got, _) = ask("{ nums { i f s b id k l } }", [("GET /nums", r#"{"i":5.0,"f":"1.5","s":7,"b":true,"id":12345678901234567890,"k":"NEWS","l":[1,2]}"#)])
+        assert got == r#"{"data":{"nums":{"i":5,"f":1.5,"s":"7","b":true,"id":"12345678901234567890","k":"NEWS","l":[1,2]}}}"#
+        let (bad, _) = ask("{ nums { i f s b id k l } }", [("GET /nums", r#"{"i":3000000000,"f":"x","s":{},"b":"y","id":[],"k":"NOPE","l":[1,null]}"#)])
+        assert bad.starts_with(r#"{"data":{"nums":{"i":null,"f":null,"s":null,"b":null,"id":null,"k":null,"l":null}},"errors":["#)
+    }
+}
+
+test "mistakes in a query are refused before any call" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, str)> = [
+            ("{ nope }", "Cannot query field \\\"nope\\\" on type \\\"Query\\\"."),
+            ("{ posts }", "must have a selection of subfields"),
+            ("{ greet { x } }", "must not have a selection"),
+            ("{ post { id } }", "argument \\\"id\\\" of type \\\"Int!\\\" is required"),
+            ("{ post(id: \"1\") { id } }", "Expected value of type \\\"Int\\\", found \\\"1\\\""),
+            ("{ post(id: 1, x: 2) { id } }", "Unknown argument \\\"x\\\""),
+            ("{ post(id: 99999999999) { id } }", "Expected value of type"),
+            ("{ ...F } fragment F on Query { ...G } fragment G on Query { ...F }", "within itself"),
+            ("{ posts { ...F } } fragment F on Post { id ...F }", "within itself"),
+            ("{ greet ...F }", "Unknown fragment"),
+            ("{ greet } fragment F on Query { greet }", "never used"),
+            ("{ posts { ...F } } fragment F on User { id }", "can never be of type"),
+            ("{ a: greet a: posts { id } }", "conflict"),
+            ("{ a: post(id: 1) { id } a: post(id: 2) { id } }", "conflict"),
+            ("query($$x: Int) { greet }", "never used"),
+            ("{ post(id: $$x) { id } }", "is not defined"),
+            ("query($$x: Int) { post(id: $$x) { id } }", "used in position expecting type"),
+            ("query($$x: Int!) { post(id: $$x) { id } }", "was not provided"),
+            ("query($$x: Post) { greet }", "cannot be non-input type"),
+            ("{ greet @nope }", "Unknown directive"),
+            ("{ greet } { greet }", "must be the only defined operation"),
+            ("query A { greet } query B { greet }", "Must provide operation name"),
+            ("subscription { x }", "not configured to execute subscription"),
+            ("mutation { add(input: {}) { id } }", "was not provided"),
+            ("mutation { add(input: {title: \"a\", z: 1}) { id } }", "is not defined by type"),
+            ("mutation { add(input: {title: \"a\", kind: \"NEWS\"}) { id } }", "Expected value of type"),
+        ]
+        for (q, want) in cases {
+            let (got, log) = ask(q, [])
+            if !got.contains(want) { assert got == want }
+            assert log == ""
+        }
+    }
+}
+
+test "variables are checked" {
+    provide { std.sys.Host } {
+        let q = r#""query":"mutation($i: NewPost!) { add(input: $i) { id } }""#
+        for (vars, want) in [("{}", "was not provided"), (r#"{"i":{"title":1}}"#, "invalid value"), (r#"{"i":{"title":"a","x":1}}"#, "not defined by type"), (r#"{"i":{}}"#, "was not provided"), (r#"{"i":null}"#, "non-null")] {
+            let (got, log) = ask("{$q,\"variables\":$vars}", [])
+            if !got.contains(want) { assert got == want }
+            assert log == ""
+        }
+        let (_, log) = ask("{$q,\"variables\":{\"i\":{\"title\":\"a\",\"tags\":\"b\"}}}", [("POST", "{\"id\":1}")])
+        assert log == r#"POST /posts {"title":"a","tags":["b"],"kind":"NEWS"}"#
+    }
+}
+
+test "introspection" {
+    provide { std.sys.Host } {
+        let (got, _) = ask("{ __schema { queryType { name } } __type(name: \"Post\") { name kind fields { name type { kind name ofType { name } } } } no: __type(name: \"X\") { name } }", [])
+        assert got.starts_with(r#"{"data":{"__schema":{"queryType":{"name":"Query"}},"__type":{"name":"Post","kind":"OBJECT","fields":[{"name":"id","type":{"kind":"NON_NULL","name":null,"ofType":{"name":"Int"}}},"#)
+        assert got.ends_with("\"no\":null}}")
+    }
+}
+
+test "small queries cannot ask for enormous work" {
+    provide { std.sys.Host } {
+        let q = "{ ...A0 }"
+        for i in 0..40 { q.push(" fragment A$i on Query { a$i: greet ...A${i + 1} ...A${i + 1} }") }
+        q.push(" fragment A40 on Query { greet }")
+        let (a, _) = ask(q, [])
+        assert a.starts_with("{\"data\":{\"a0\"")
+        let wide = "{ posts { ...B0 } }"
+        for i in 0..20 { wide.push(" fragment B$i on Post { x$i: author { posts { ...B${i + 1} } } y$i: author { posts { ...B${i + 1} } } }") }
+        wide.push(" fragment B20 on Post { id }")
+        let (b, log) = ask(wide, [])
+        assert b == r#"{"errors":[{"message":"The query selects too many fields."}]}"#
+        assert log == ""
+    }
+}

@@ -1,0 +1,209 @@
+/// Turns arguments and variables into checked JSON.
+namespace engine
+
+priv fn fail_var(name: str, why: str, pos: gql.Pos) -> Problem {
+    Problem { msg: "Variable \"$$$name\" got invalid value: $why", pos: .Some(pos) }
+}
+
+/// The variables of a request as a JSON object, with defaults filled in.
+pub fn coerce_vars(s: schema.Schema, op: gql.Operation, given: Option<(view tape.Doc, u32)>) -> tape.Doc fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for v in op.vars {
+        let ty = schema.Ty { base: s.find(v.ty.name) ?? 0, wrap: v.ty.wrap }
+        let found: Option<u32> = if given is .Some((d, at)) { d.get(at, v.name) } else { .None }
+        if found is .None && v.default is .None {
+            if ty.wrap.required() { fail Problem { msg: "Variable \"$$${v.name}\" of required type \"${s.ty_text(ty)}\" was not provided.", pos: .Some(v.pos) } }
+            continue
+        }
+        if !first { out.push_byte(',') }
+        first = false
+        tape.push_string(mut out, v.name)
+        out.push_byte(':')
+        if found is .Some(at) {
+            if given is .Some((d, _)) { push_given(s, mut out, d, at, ty, v.name, v.pos)? }
+        } else if v.default is .Some(d) { push_arg(s, mut out, d, ty, empty_doc()) }
+    }
+    out.push_byte('}')
+    tape.Doc.parse(std.bytes.Bytes.into_vec(move out)) catch { _ => fail Problem { msg: "The variables are too large.", pos: .None } }
+}
+
+priv fn empty_doc() -> tape.Doc { tape.Doc.parse_str("{}") catch { _ => tape.Doc.new() } }
+
+/// Checks a value the client sent and writes it in its final form.
+priv fn push_given(s: schema.Schema, mut out: std.bytes.Bytes, d: tape.Doc, at: u32, ty: schema.Ty, name: str, pos: gql.Pos) fails { Problem } {
+    let kind = d.kind(at)
+    if kind is .Null {
+        if ty.wrap.required() { fail fail_var(name, "expected a non-null value of type \"${s.ty_text(ty)}\".", pos) }
+        out.push_str("null")
+        return
+    }
+    if ty.wrap.is_list() {
+        let item = schema.Ty { base: ty.base, wrap: ty.wrap.item() }
+        out.push_byte('[')
+        if kind is .Arr {
+            let i = at + 1
+            let end = d.nodes[at.to_u64()].next
+            while i < end {
+                if i > at + 1 { out.push_byte(',') }
+                push_given(s, mut out, d, i, item, name, pos)?
+                i = d.nodes[i.to_u64()].next
+            }
+        } else { push_given(s, mut out, d, at, item, name, pos)? }
+        out.push_byte(']')
+        return
+    }
+    let t = s.types[ty.base.to_u64()]
+    let good = match t.kind {
+        .Enum => if kind is .Str {
+            let text = d.text(at) ?? ""
+            t.values.find_index({ v => v.name == text }) is .Some(_)
+        } else { false },
+        .Input => {
+            if !(kind is .Obj) { fail fail_var(name, "expected type \"${t.name}\" to be an object.", pos) }
+            out.push_byte('{')
+            let first = true
+            let i = at + 1
+            let end = d.nodes[at.to_u64()].next
+            while i < end {
+                let key = d.text(i) ?? ""
+                let .Some(k) = t.inputs.find_index({ f => f.name == key }) else {
+                    fail fail_var(name, "field \"${key[0..key.floor_char_boundary(std.num.min(key.len(), 60))]}\" is not defined by type \"${t.name}\".", pos)
+                }
+                if !first { out.push_byte(',') }
+                first = false
+                tape.push_string(mut out, key)
+                out.push_byte(':')
+                push_given(s, mut out, d, i + 1, t.inputs[k].ty, name, pos)?
+                i = d.nodes[(i + 1).to_u64()].next
+            }
+            for f in t.inputs {
+                if d.get(at, f.name) is .Some(_) { continue }
+                if f.default is .Some(v) {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    tape.push_string(mut out, f.name)
+                    out.push_byte(':')
+                    push_arg(s, mut out, v, f.ty, d)
+                } else if f.ty.wrap.required() { fail fail_var(name, "field \"${f.name}\" of required type \"${s.ty_text(f.ty)}\" was not provided.", pos) }
+            }
+            out.push_byte('}')
+            return
+        }
+        .Object => false,
+        .Scalar => match t.scalar {
+            .Int => (kind is .Int) && fits_i32(std.text.from_utf8_lossy(d.raw(at))),
+            .Float => kind is .Int || kind is .Float,
+            .Str => kind is .Str,
+            .Bool => kind is .True || kind is .False,
+            .Id => {
+                if kind is .Int { out.push_byte('"'); out.push_bytes(d.raw(at)); out.push_byte('"'); return }
+                kind is .Str
+            }
+            .Any => true,
+        },
+    }
+    if !good { fail fail_var(name, "expected type \"${t.name}\".", pos) }
+    out.push_bytes(d.json(at))
+}
+
+/// Writes a validated value as JSON. Variables come from `vars`, already coerced.
+pub fn push_arg(s: schema.Schema, mut out: std.bytes.Bytes, v: gql.Value, ty: schema.Ty, vars: tape.Doc) {
+    match v {
+        .Null => { out.push_str("null"); return }
+        .Var(name) => {
+            if vars.get(0, name) is .Some(at) {
+                // A single value is allowed where a list is expected.
+                let wraps = ty.wrap.is_list() && !(vars.kind(at) is .Arr) && !(vars.kind(at) is .Null)
+                if wraps { out.push_byte('[') }
+                out.push_bytes(vars.json(at))
+                if wraps { out.push_byte(']') }
+            } else { out.push_str("null") }
+            return
+        }
+        _ => (),
+    }
+    if ty.wrap.is_list() {
+        let item = schema.Ty { base: ty.base, wrap: ty.wrap.item() }
+        out.push_byte('[')
+        if v is .List(items) {
+            let first = true
+            for x in items { if !first { out.push_byte(',') }; first = false; push_arg(s, mut out, x, item, vars) }
+        } else { push_arg(s, mut out, v, item, vars) }
+        out.push_byte(']')
+        return
+    }
+    let t = s.types[ty.base.to_u64()]
+    match v {
+        .Bool(v) => out.push_str(if v { "true" } else { "false" }),
+        .Int(text) => if t.scalar is .Id && t.kind is .Scalar { tape.push_string(mut out, text) } else { out.push_str(text) },
+        .Float(text) => out.push_str(text),
+        .Str(text) => tape.push_string(mut out, text),
+        .Enum(name) => tape.push_string(mut out, name),
+        .List(items) => {
+            out.push_byte('[')
+            let first = true
+            for x in items { if !first { out.push_byte(',') }; first = false; push_arg(s, mut out, x, ty, vars) }
+            out.push_byte(']')
+        }
+        .Object(fields) => {
+            out.push_byte('{')
+            let first = true
+            for f in fields {
+                let inner = if t.kind is .Input { if t.inputs.find_index({ d => d.name == f.name }) is .Some(k) { t.inputs[k].ty } else { ty } } else { ty }
+                if f.value is .Var(name) { if vars.get(0, name) is .None { continue } }
+                if !first { out.push_byte(',') }
+                first = false
+                tape.push_string(mut out, f.name)
+                out.push_byte(':')
+                push_arg(s, mut out, f.value, inner, vars)
+            }
+            for d in t.inputs {
+                let given = false
+                for f in fields {
+                    if f.name == d.name { given = if f.value is .Var(name) { vars.get(0, name) is .Some(_) } else { true } }
+                }
+                if given { continue }
+                if d.default is .Some(v) {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    tape.push_string(mut out, d.name)
+                    out.push_byte(':')
+                    push_arg(s, mut out, v, d.ty, vars)
+                }
+            }
+            out.push_byte('}')
+        }
+        _ => out.push_str("null"),
+    }
+}
+
+/// The arguments of one field as a JSON object. An argument without a value is left out.
+/// Fails when a variable without a value leaves a required argument empty.
+pub fn build_args(s: schema.Schema, args: Vec<gql.Arg>, defs: Vec<schema.Input>, vars: tape.Doc, pos: gql.Pos) -> tape.Doc fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for d in defs {
+        let value: Option<view gql.Value> = .None
+        if gql.find_arg(args, d.name) is .Some(i) { value = .Some(args[i].value) }
+        if value is .Some(v) { if v is .Var(name) { if vars.get(0, name) is .None { value = .None } } }
+        if value is .None { if d.default is .Some(v) { value = .Some(v) } }
+        let missing = Problem { msg: "Argument \"${d.name}\" of required type \"${s.ty_text(d.ty)}\" was not provided a value.", pos: .Some(pos) }
+        let .Some(v) = value else {
+            if d.ty.wrap.required() { fail missing }
+            continue
+        }
+        if d.ty.wrap.required() {
+            if v is .Var(name) { if vars.get(0, name) is .Some(at) { if vars.kind(at) is .Null { fail missing } } }
+        }
+        if !first { out.push_byte(',') }
+        first = false
+        tape.push_string(mut out, d.name)
+        out.push_byte(':')
+        push_arg(s, mut out, v, d.ty, vars)
+    }
+    out.push_byte('}')
+    tape.Doc.parse(std.bytes.Bytes.into_vec(move out)) catch { _ => fail Problem { msg: "The arguments are too large.", pos: .Some(pos) } }
+}

@@ -1,0 +1,204 @@
+/// A query prepared for execution: fragments expanded, fields merged, everything looked up once.
+namespace engine
+
+/// How a field's value is written.
+@derive(Copy, Eq)
+pub enum Shape { Object, Leaf { scalar: schema.Scalar }, Enum, Typename }
+
+@derive(Copy, Eq)
+pub enum Args { None, Fixed { at: u32 }, PerRequest { at: u32 } }
+
+pub struct Step {
+    /// The name in the response.
+    pub key: str,
+    /// The same as `"key":`, ready to be copied.
+    pub label: str,
+    /// The member of the parent value.
+    pub name: str,
+    /// The type that declares the field, for messages and `__typename`.
+    pub owner: u32,
+    pub ty: schema.Ty,
+    pub shape: Shape,
+    pub source: schema.Source,
+    pub parent: u32 = 0,
+    /// Children are `first..last` in `Plan.steps`.
+    pub first: u32 = 0,
+    pub last: u32 = 0,
+    /// This field or one below it has to be fetched.
+    pub wants: bool = false,
+    pub args: Args = .None,
+    /// Leaves out deprecated entries, as introspection does unless asked.
+    pub hide_deprecated: bool = false,
+    /// A value of the introspection type `__Type`, which may be a link.
+    pub is_type: bool = false,
+    pub pos: gql.Pos,
+}
+
+/// Arguments that depend on variables, built for each request.
+pub struct Pending { pub step: u32, pub args: Vec<gql.Arg>, pub defs: Vec<schema.Input>, pub pos: gql.Pos }
+
+pub struct Plan {
+    pub kind: gql.OpKind,
+    /// Step 0 is the operation itself.
+    pub steps: Vec<Step>,
+    pub fixed: Vec<tape.Doc>,
+    pub pending: Vec<Pending>,
+    /// Identical requests may share one execution: a query whose every call is marked `dedupe`.
+    pub shareable: bool,
+}
+
+@derive(Copy)
+pub struct Limits {
+    /// Fields after expanding fragments. Small documents can describe enormous ones.
+    pub steps: u64 = 10_000,
+    /// Upstream requests for one GraphQL request.
+    pub calls: u64 = 10_000,
+    pub response: u64 = 67_108_864,
+    pub errors: u64 = 100,
+}
+
+priv struct Merged { key: str, fields: Vec<u32> }
+
+priv struct Collector { left: u64, at: Map<str, u64> }
+
+priv fn included(list: Vec<gql.Directive>, vars: tape.Doc) -> bool {
+    for d in list {
+        let value = false
+        for a in d.args {
+            match a.value {
+                .Bool(v) => value = v,
+                .Var(name) => if vars.get(0, name) is .Some(at) { value = vars.kind(at) is .True },
+                _ => (),
+            }
+        }
+        if (d.name == "skip") == value { return false }
+    }
+    true
+}
+
+priv fn Collector.collect(mut c: Collector, q: gql.Query, vars: tape.Doc, sels: u32, mut out: Vec<Merged>, mut seen: Set<str>) fails { Problem } {
+    for x in q.sets[sels.to_u64()] {
+        if c.left == 0 { fail Problem { msg: "The query selects too many fields.", pos: .None } }
+        c.left -= 1
+        match x {
+            .Field(at) => {
+                let f = q.fields[at.to_u64()]
+                if !included(f.directives, vars) { continue }
+                let key = if f.alias is .Some(a) { a.clone() } else { f.name.clone() }
+                if c.at.lookup(key) is .Some(i) {
+                    let old = q.fields[out[i].fields[0].to_u64()]
+                    if old.name != f.name || !same_args(old.args, f.args) {
+                        fail Problem { msg: "Fields \"$key\" conflict because they ask for different things. Use different aliases on the fields to fetch both.", pos: .Some(f.pos) }
+                    }
+                    out[i].fields.push(at)
+                } else { c.at.insert(key.clone(), out.len()); out.push(Merged { key, fields: [at] }) }
+            }
+            .Spread { name, directives, .. } => {
+                if !included(directives, vars) || seen.contains(name) { continue }
+                let _ = seen.insert(name.clone())
+                if q.frags.find_index({ f => f.name == name }) is .Some(i) { c.collect(q, vars, q.frags[i].sels, mut out, mut seen)? }
+            }
+            .Inline { directives, sels, .. } => if included(directives, vars) { c.collect(q, vars, sels, mut out, mut seen)? },
+        }
+    }
+}
+
+priv fn same_args(a: Vec<gql.Arg>, b: Vec<gql.Arg>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a {
+        let .Some(i) = gql.find_arg(b, x.name) else { return false }
+        if b[i].value != x.value { return false }
+    }
+    true
+}
+
+priv fn has_vars(v: gql.Value) -> bool {
+    match v {
+        .Var(_) => true,
+        .List(items) => items.find_index({ x => has_vars(x) }) is .Some(_),
+        .Object(fields) => fields.find_index({ f => has_vars(f.value) }) is .Some(_),
+        _ => false,
+    }
+}
+
+/// Names of the variables that `@skip` and `@include` look at. A plan is only good for one
+/// combination of their values.
+pub fn condition_vars(q: gql.Query) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in q.fields { note(f.directives, mut out) }
+    for set in q.sets {
+        for x in set {
+            match x {
+                .Field(_) => (),
+                .Spread { directives, .. } | .Inline { directives, .. } => note(directives, mut out),
+            }
+        }
+    }
+    out
+}
+
+priv fn note(list: Vec<gql.Directive>, mut out: Vec<str>) {
+    for d in list { for a in d.args { if a.value is .Var(name) { if !out.contains(name) { out.push(name.clone()) } } } }
+}
+
+/// Plans operation `at` of a validated query.
+pub fn plan_operation(s: schema.Schema, q: gql.Query, at: u64, vars: tape.Doc, limits: Limits) -> Plan fails { Problem } {
+    let op = q.ops[at]
+    let root = if op.kind is .Mutation { s.mutation ?? s.query } else { s.query }
+    let out = Plan { kind: op.kind, steps: [], fixed: [], pending: [], shareable: op.kind is .Query }
+    let none = gql.Pos { line: 0, col: 0 }
+    out.steps.push(Step { key: "", label: "", name: "", owner: root, ty: schema.Ty { base: root, wrap: gql.Wrap {} }, shape: .Object, source: .Group, pos: none })
+    let c = Collector { left: limits.steps, at: Map.new() }
+    // Breadth first, so the children of a step lie next to each other.
+    let sets: Vec<Vec<u32>> = [[op.sels]]
+    let next: u64 = 0
+    while next < out.steps.len() {
+        let me = next
+        next += 1
+        if !(out.steps[me].shape is .Object) { continue }
+        let groups: Vec<Merged> = []
+        let seen: Set<str> = Set.new()
+        c.at.clear()
+        for sels in sets[me] { c.collect(q, vars, sels, mut groups, mut seen)? }
+        let owner = out.steps[me].ty.base
+        out.steps[me].first = out.steps.len().to_u32()
+        for g in groups {
+            let f = q.fields[g.fields[0].to_u64()]
+            let label = std.bytes.Bytes.new()
+            tape.push_string(mut label, g.key)
+            label.push_byte(':')
+            let step = Step { parent: me.to_u32(), key: g.key.clone(), label: label.to_str() ?? "", name: f.name.clone(), owner, ty: schema.Ty { base: 0, wrap: gql.Wrap {} }, shape: .Typename, source: .Parent, pos: f.pos }
+            if f.name == "__typename" { out.steps.push(step); sets.push([]); continue }
+            let .Some(def) = field_of(s, owner, f.name) else { fail Problem { msg: "Cannot query field \"${f.name}\".", pos: .Some(f.pos) } }
+            let t = s.types[def.ty.base.to_u64()]
+            step.ty = def.ty
+            step.source = def.source
+            step.is_type = t.meta && t.name == "__Type"
+            step.shape = match t.kind { .Object => .Object, .Enum => .Enum, _ => .Leaf { scalar: t.scalar } }
+            step.wants = match def.source { .Http(i) => { if !s.https[i.to_u64()].dedupe { out.shareable = false }; true }, .Expr(i) => !s.exprs[i.to_u64()].is_const(), .MetaType => true, _ => false }
+            if !def.args.is_empty() {
+                let dynamic = f.args.find_index({ a => has_vars(a.value) }) is .Some(_)
+                if dynamic {
+                    step.args = .PerRequest { at: out.pending.len().to_u32() }
+                    out.pending.push(Pending { step: out.steps.len().to_u32(), args: f.args.clone(), defs: def.args.clone(), pos: f.pos })
+                } else {
+                    step.args = .Fixed { at: out.fixed.len().to_u32() }
+                    out.fixed.push(build_args(s, f.args, def.args, vars, f.pos)?)
+                }
+                step.hide_deprecated = s.types[owner.to_u64()].meta
+            }
+            let inner: Vec<u32> = []
+            for x in g.fields { inner.push(q.fields[x.to_u64()].sels) }
+            out.steps.push(step)
+            sets.push(inner)
+        }
+        out.steps[me].last = out.steps.len().to_u32()
+    }
+    // Children come after their parents, so one pass from the end spreads `wants` upwards.
+    let i = out.steps.len()
+    while i > 0 {
+        i -= 1
+        for k in out.steps[i].first..out.steps[i].last { if out.steps[k.to_u64()].wants { out.steps[i].wants = true } }
+    }
+    out
+}
